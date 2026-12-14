@@ -41,6 +41,34 @@ enum TrialRules {
         return min(max(stored > 0 ? stored : initial, 220), upper)
     }
 
+    /// 追加パネルの入力を、単語に分ける。Claude Code のプラグインの行
+    /// （`/plugin marketplace add owner/repo`・`claude plugin marketplace add …`）は、その取得元だけにする。
+    /// `install` の行は、取得元が分からないので捨てる
+    static func inputTokens(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).flatMap { line -> [String] in
+            let words = line.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+            guard let command = pluginCommand(words) else { return words }
+            guard command.starts(with: ["marketplace", "add"]), command.count > 2 else { return [] }
+            return [String(command[2].prefix(while: { $0 != "#" }))]
+        }
+    }
+
+    /// プラグインの行なら、`/plugin`・`claude plugin` より後ろの語
+    private static func pluginCommand(_ words: [String]) -> [String]? {
+        var rest = words[...]
+        if rest.first == "$" || rest.first == ">" { rest = rest.dropFirst() }
+        if rest.first == "/plugin" { return Array(rest.dropFirst()) }
+        if rest.first == "claude", ["plugin", "plugins"].contains(rest.dropFirst().first ?? "") { return Array(rest.dropFirst(2)) }
+        return nil
+    }
+
+    /// `install` の行だけで、登録できるものが無い
+    static func isPluginInstallOnly(_ text: String) -> Bool {
+        inputTokens(text).isEmpty && text.split(whereSeparator: \.isNewline).contains {
+            pluginCommand($0.split(whereSeparator: \.isWhitespace).map(String.init))?.first == "install"
+        }
+    }
+
     /// 追加パネルの入力が、登録か検索か。全部が URL か owner/repo の形なら登録（URL の良し悪しは core が判断する）
     static func isRegistration(_ tokens: [String]) -> Bool {
         !tokens.isEmpty && tokens.allSatisfy {

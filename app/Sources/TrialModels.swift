@@ -179,6 +179,13 @@ enum TrialStatus {
 }
 
 /// GitHub の検索の結果（`try search`）
+/// 登録の前に読む README（`preview` の出力）
+struct TrialPreview: Decodable {
+    let repo: String
+    /// README が無ければ nil
+    let text: String?
+}
+
 struct TrialSearchResult: Decodable {
     struct Hit: Decodable, Identifiable {
         let repo: String

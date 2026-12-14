@@ -211,11 +211,13 @@ final class TrialViewModelTests: XCTestCase {
     func testAddKeepsOnlyTheRejectedInputs() {
         let core = FakeCore(); reply(core)
         let vm = makeVM(core)
-        vm.urlText = "o/ok bad url"
+        vm.openAdd(query: "o/ok bad url")
         vm.add()
+        XCTAssertTrue(vm.showAdd, "一部でも失敗したら、パネルは閉じない")
         XCTAssertEqual(vm.urlText, "bad url")
         XCTAssertEqual(vm.addRejected.count, 1)
         XCTAssertTrue(vm.addRejected[0].contains("bad url"))
+        XCTAssertTrue(vm.addRejected[0].contains("owner/repo"), "理由も出る")
         XCTAssertNil(vm.banner)
     }
 
@@ -238,6 +240,7 @@ final class TrialViewModelTests: XCTestCase {
         core.autoReply = { args in args.contains("remove") ? (false, "外せません") : (args.contains("items") ? (true, itemsSample) : (args.contains("show") ? (true, showSample) : nil)) }
         vm.remove(try item())
         XCTAssertEqual(vm.selectedId, 1, "失敗したら、選択は、そのまま")
+        XCTAssertNotNil(vm.detail, "詳細も、そのまま")
         XCTAssertNotNil(vm.banner)
     }
 

@@ -188,6 +188,12 @@ pub enum TryCmd {
         query: String,
     },
 
+    /// Print a repository's README before adding it (api.github.com only, no LLM, nothing saved) / 登録の前に README を読む（通信は api.github.com だけ・LLM は使わない・何も保存しない）
+    Preview {
+        /// owner/repo or URL / owner/repo か URL
+        repo: String,
+    },
+
     /// Create a .command file to approve and run in Terminal (runs nothing) / 端末で承認して実行するための、起動用のファイル（.command）を作って、そのパスを出す。何も実行しない。
     /// 承認は、開いた端末の中で行う（窓は、端末を開くだけ）
     LaunchScript {
@@ -342,6 +348,10 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
         }
         TryCmd::Search { query } => {
             print!("{}", render_search_json(&db, http, &query)?);
+            Ok(())
+        }
+        TryCmd::Preview { repo } => {
+            print!("{}", render_preview_json(http, &repo)?);
             Ok(())
         }
         TryCmd::LaunchScript { item_id, pick, serve, serve_args } => {
@@ -1268,6 +1278,12 @@ fn render_search_json(db: &TryDb, http: &dyn HttpGet, query: &str) -> Result<Str
     Ok(serde_json::to_string(&serde_json::json!({ "items": items }))? + "\n")
 }
 
+fn render_preview_json(http: &dyn HttpGet, input: &str) -> Result<String> {
+    let repo = parse_github_url(input)?;
+    let text = super::github::fetch_readme(http, &repo)?.map(|t| sanitize_for_terminal(&t.replace("\r\n", "\n")));
+    Ok(serde_json::to_string(&serde_json::json!({ "repo": repo.full_name(), "text": text }))? + "\n")
+}
+
 /// README に書かれた、手元のサーバーのポート（`localhost:8000` など）。出てきた順で、3 つまで
 fn readme_ports(text: &str) -> Vec<u16> {
     let mut out: Vec<(usize, u16)> = Vec::new();
@@ -1916,6 +1932,23 @@ mod tests {
         let cfg = EvalConfig { program: "/no/such/claude".into(), ..EvalConfig::default() };
         let e = cmd_translate(&db, item, "ja", false, false, &cfg, &never).await.unwrap_err().to_string();
         assert!(e.contains("ANTHROPIC_API_KEY"), "{e}");
+    }
+
+    #[test]
+    fn preview_reads_only_the_readme_and_handles_missing_and_limits() {
+        let (mut http, _) = fake_repo();
+        let url = "https://api.github.com/repos/o/r/readme";
+        let get = |http: &crate::trial::github::tests::FakeHttp| {
+            render_preview_json(http, "o/r").map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap())
+        };
+        assert!(get(&http).unwrap()["text"].is_null(), "README が無ければ null");
+        http.routes.insert(url.into(), (200, b"# t\r\n\x1b[2Jx".to_vec()));
+        http.calls.lock().unwrap().clear();
+        assert_eq!(get(&http).unwrap()["text"], "# t\n\\x1b[2Jx");
+        assert_eq!(*http.calls.lock().unwrap(), [url], "取るのは README だけ");
+        http.routes.insert(url.into(), (403, Vec::new()));
+        assert!(get(&http).is_err(), "回数の上限は、エラー");
+        assert!(render_preview_json(&http, "https://example.com/o/r").is_err());
     }
 
     #[test]

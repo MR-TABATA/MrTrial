@@ -42,6 +42,15 @@ final class TrialViewModel: ObservableObject {
     @Published var searching = false
     @Published var searchResults: [TrialSearchResult.Hit]?
     @Published var searchError: String?
+    /// 検索の結果で、README を開いている行
+    @Published var preview: Preview?
+    struct Preview: Equatable {
+        enum State: Equatable { case loading, loaded(String?), failed(String) }
+        let hit: String
+        var state: State
+    }
+    /// 読んだ README（同じ行を、もう一度取りに行かない。GitHub の回数に上限がある）
+    private var previewCache: [String: String?] = [:]
     /// 翻訳中の品目（同時に 1 件だけ）と、その中断
     @Published var translatingItem: Int?
     private var cancelTranslate: (() -> Void)?
@@ -117,7 +126,7 @@ final class TrialViewModel: ObservableObject {
     }
 
     var selected: TrialListItem? { list?.items.first { $0.item_id == selectedId } }
-    var urls: [String] { urlText.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init) }
+    var urls: [String] { TrialRules.inputTokens(urlText) }
     var isBusy: Bool { busy != nil || evalSheet?.running == true }
 
     // MARK: 読み込み
@@ -180,6 +189,7 @@ final class TrialViewModel: ObservableObject {
         addNotes = []
         searchResults = nil
         searchError = nil
+        preview = nil
         banner = nil   // 前の操作の失敗は、パネルに持ち込まない
         showAdd = true
     }
@@ -196,6 +206,7 @@ final class TrialViewModel: ObservableObject {
         searchError = nil
         addRejected = []
         addNotes = []
+        preview = nil
         core.run(args: args(["search", "--query=" + q])) { [weak self] ok, out in
             guard let self = self else { return }
             self.searching = false
@@ -207,6 +218,23 @@ final class TrialViewModel: ObservableObject {
             // 似たものを探すとき、選んでいる品目そのものは出さない
             let current = self.selected?.repo.lowercased()
             self.searchResults = r.items.filter { $0.repo.lowercased() != current }
+        }
+    }
+
+    /// 検索の結果の行を押した: README を読む（LLM は使わない・何も保存しない）
+    func showPreview(_ hit: TrialSearchResult.Hit) {
+        let repo = hit.repo
+        if let cached = previewCache[repo] { preview = Preview(hit: repo, state: .loaded(cached)); return }
+        if preview == Preview(hit: repo, state: .loading) { return }
+        preview = Preview(hit: repo, state: .loading)
+        core.run(args: args(["preview", "--", repo])) { [weak self] ok, out in
+            guard let self = self else { return }
+            let decoded = ok ? try? JSONDecoder().decode(TrialPreview.self, from: Data(out.utf8)) : nil
+            if let d = decoded { self.previewCache[repo] = .some(d.text) }
+            // ほかの行に移っていたら、画面は変えない
+            guard self.preview?.hit == repo else { return }
+            self.preview?.state = decoded.map { .loaded($0.text) }
+                ?? .failed(out.isEmpty ? tr("README を読めませんでした", "Couldn't read the README") : out)
         }
     }
 
@@ -400,8 +428,12 @@ final class TrialViewModel: ObservableObject {
         if !opener(u) { fail(tr("ブラウザを開けませんでした", "Couldn't open the browser"), full: u.absoluteString) }
     }
 
-    func openOnGitHub(_ item: TrialListItem) {
-        guard let u = URL(string: item.url), u.scheme == "https", u.host == "github.com" else { return }
+    func openOnGitHub(_ item: TrialListItem) { openGitHubPage(item.url) }
+
+    func openOnGitHub(_ hit: TrialSearchResult.Hit) { openGitHubPage(hit.url) }
+
+    private func openGitHubPage(_ url: String) {
+        guard let u = URL(string: url), u.scheme == "https", u.host == "github.com" else { return }
         if !opener(u) { fail(tr("ブラウザを開けませんでした", "Couldn't open the browser"), full: u.absoluteString) }
     }
 

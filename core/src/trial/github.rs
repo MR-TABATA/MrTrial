@@ -193,6 +193,18 @@ pub struct SearchHit {
     pub updated_at: String,
 }
 
+/// 登録の前に読むための README（`GET /repos/{owner}/{repo}/readme`）。README が無ければ None。
+/// 返る文章は、外から来る信頼できない文章。表示するだけ（保存・評価・実行をしない）
+pub fn fetch_readme(http: &dyn HttpGet, repo: &RepoRef) -> Result<Option<String>> {
+    let url = format!("{}repos/{}/{}/readme", API_PREFIX, repo.owner, repo.repo);
+    let resp = http.get(&url, "application/vnd.github.raw+json", 300_000)?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    check_status(&resp, "README")?;
+    Ok(Some(String::from_utf8_lossy(&resp.body).into_owned()))
+}
+
 /// GitHub のリポジトリ検索（`GET /search/repositories`・認証なし・1 分に 10 回まで）。LLM は使わない。
 /// 返る文章は、外から来る信頼できない文章。表示するだけ
 pub fn search_repos(http: &dyn HttpGet, query: &str, per_page: u32) -> Result<Vec<SearchHit>> {

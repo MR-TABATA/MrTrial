@@ -12,7 +12,7 @@ The window, the CLI messages and the AI evaluation are in Japanese when your Mac
 
 ## What it does
 
-1. **Collect** repository URLs, or search GitHub and pick from the results.
+1. **Collect** repository URLs or Claude Code `/plugin marketplace add` lines, or search GitHub, read each README, and pick from the results.
 2. **Fetch** the README, manifests, install scripts and license through the GitHub API. Nothing is executed.
 3. **Evaluate** with Claude: what you can do with it, what you need to start, where it runs, install candidates and risks. Quotes are checked against the fetched files.
 4. **Try** an allowed install command in a container, after you approve the exact command in Terminal. The container is deleted afterwards.

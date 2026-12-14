@@ -28,15 +28,28 @@ struct AddPanelView: View {
             ForEach(vm.addRejected, id: \.self) { problem(tr("登録できません: \($0)", "Couldn't add: \($0)")) }
             ForEach(vm.addNotes, id: \.self) { Text($0).font(.ui(11)).foregroundColor(.secondary) }
 
+            if TrialRules.isPluginInstallOnly(vm.urlText) {
+                problem(tr("install の行だけでは、リポジトリが分かりません。「/plugin marketplace add owner/repo」の行も貼ってください。", "An install line alone doesn't name a repository. Paste the “/plugin marketplace add owner/repo” line too."))
+            }
+
             if vm.addPanelExpanded {
-                results
+                if let p = vm.preview {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 0) { results }
+                            .frame(width: TrialTheme.scaled(380))
+                        Divider()
+                        previewPane(p)
+                    }
+                } else {
+                    results
+                }
             } else {
-                Text(tr("URL か owner/repo は登録（何行でも）。言葉は GitHub を検索します。", "A URL or owner/repo is added (one per line). Words search GitHub."))
+                Text(tr("URL・owner/repo・「/plugin marketplace add …」の行は登録（何行でも）。言葉は GitHub を検索します。", "A URL, owner/repo or “/plugin marketplace add …” line is added (one per line). Words search GitHub."))
                     .font(.ui(11.5)).foregroundColor(.secondary)
             }
 
             HStack {
-                Text(vm.addPanelExpanded ? tr("Return で実行・Esc で閉じる。検索の言葉は GitHub に送られます（1 分に 10 回まで）。", "Return to run, Esc to close. Search words are sent to GitHub (up to 10 per minute).") : tr("Return で実行・Esc で閉じる", "Return to run, Esc to close"))
+                Text(vm.addPanelExpanded ? tr("行を押すと README を読めます。検索は 1 分に 10 回、README と取得は合わせて 1 時間に 60 回まで（GitHub の制限）。", "Click a row to read its README. GitHub limits: 10 searches a minute; 60 README and fetch requests an hour.") : tr("Return で実行・Esc で閉じる", "Return to run, Esc to close"))
                     .font(.ui(10.5)).foregroundColor(.secondary)
                 Spacer()
                 Button(tr("閉じる", "Close")) { vm.showAdd = false }.buttonStyle(TrialButtonStyle(tone: .quiet)).keyboardShortcut(.cancelAction)
@@ -44,8 +57,8 @@ struct AddPanelView: View {
         }
         .padding(16)
         // 登録だけのときは、中身の高さに合わせた小さいパネル
-        .frame(width: TrialTheme.scaled(vm.addPanelExpanded ? 620 : 420),
-               height: vm.addPanelExpanded ? TrialTheme.scaled(470) : nil)
+        .frame(width: TrialTheme.scaled(vm.addPanelExpanded ? (vm.preview == nil ? 620 : 1060) : 420),
+               height: vm.addPanelExpanded ? TrialTheme.scaled(vm.preview == nil ? 470 : 600) : nil)
         .background(TrialTheme.windowSurface)
         .onAppear { focused = true }
     }
@@ -86,6 +99,10 @@ struct AddPanelView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { vm.showPreview(h) }
+            .help(tr("README を読む", "Read the README"))
+            .accessibilityAddTraits(.isButton)
             if h.registered {
                 Text(tr("登録済み", "Added")).font(.ui(11)).foregroundColor(.secondary)
             } else {
@@ -95,6 +112,47 @@ struct AddPanelView: View {
             }
         }
         .padding(.vertical, 8)
+        .background(vm.preview?.hit == h.repo ? TrialTheme.streamSurface : Color.clear)
+    }
+
+    private func previewPane(_ p: TrialViewModel.Preview) -> some View {
+        let hit = vm.searchResults?.first { $0.repo == p.hit }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(p.hit).font(.ui(13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if let h = hit {
+                    Button(tr("GitHub で開く", "Open on GitHub")) { vm.openOnGitHub(h) }
+                        .buttonStyle(TrialButtonStyle(tone: .quiet))
+                    if h.registered {
+                        Text(tr("登録済み", "Added")).font(.ui(11)).foregroundColor(.secondary)
+                    } else {
+                        Button(tr("＋登録", "＋ Add")) { vm.add(hit: h) }
+                            .buttonStyle(TrialButtonStyle(tone: .primary))
+                            .disabled(vm.isBusy)
+                    }
+                }
+                Button(action: { vm.preview = nil }) { Image(systemName: "xmark") }
+                    .buttonStyle(TrialButtonStyle(tone: .quiet))
+                    .accessibilityLabel(tr("README を閉じる", "Close README"))
+            }
+            switch p.state {
+            case .loading:
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text(tr("読み込み中…", "Loading…")).font(.ui(12)) }
+                Spacer()
+            case .failed(let why):
+                problem(why)
+                Spacer()
+            case .loaded(nil):
+                Text(tr("README がありません。", "No README.")).font(.ui(12)).foregroundColor(.secondary)
+                Spacer()
+            case .loaded(let text?):
+                ScrollView {
+                    ReadmeBody(text: text, repo: p.hit, sha: "HEAD").id(p.hit)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func problem(_ text: String) -> some View {

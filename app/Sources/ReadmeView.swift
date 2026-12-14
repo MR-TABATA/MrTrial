@@ -87,7 +87,7 @@ struct ReadmeView: View {
     private var current: TrialDetail.Readme? { readmes.first { $0.path == chosen } ?? readmes.first }
 }
 
-private struct ReadmeBody: View {
+struct ReadmeBody: View {
     let text: String
     /// 解析は、本文が変わったときだけ（画面の更新のたびには、しない）
     @State private var blocks: [MarkdownBlock] = []
@@ -134,30 +134,12 @@ private struct ReadmeBody: View {
         case .code(let text):
             mono(text)
         case .table(let rows):
-            table(rows)
+            ReadmeTable(rows: rows)
         case .images(let images):
             ImageGroup(images: images, repo: repo, sha: sha) { enlarged = EnlargedImage(image: $0) }
         case .rule:
             Divider()
         }
-    }
-
-    private func table(_ rows: [[String]]) -> some View {
-        let columns = rows.map(\.count).max() ?? 0
-        return Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 6) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
-                GridRow {
-                    ForEach(0..<columns, id: \.self) { c in
-                        Text(ReadmeMarkdown.inline(c < row.count ? row[c] : ""))
-                            .font(.ui(12, weight: i == 0 ? .semibold : .regular))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if i < rows.count - 1 { Divider() }
-            }
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).strokeBorder(TrialTheme.controlBorder, lineWidth: 0.75))
     }
 
     /// 長い行は、横に送る（折り返すと、コードが読めなくなる）
@@ -167,6 +149,39 @@ private struct ReadmeBody: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
+    }
+}
+
+/// 表。升目は見えていなくても全部作られるので、行は少しずつ出す
+struct ReadmeTable: View {
+    static let step = 50
+    let rows: [[String]]
+    @State private var shown = ReadmeTable.step
+
+    var body: some View {
+        let visible = Array(rows.prefix(shown))
+        let columns = visible.map(\.count).max() ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 6) {
+                ForEach(Array(visible.enumerated()), id: \.offset) { i, row in
+                    GridRow {
+                        ForEach(0..<columns, id: \.self) { c in
+                            Text(ReadmeMarkdown.inline(c < row.count ? row[c] : ""))
+                                .font(.ui(12, weight: i == 0 ? .semibold : .regular))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if i < visible.count - 1 { Divider() }
+                }
+            }
+            if rows.count > visible.count {
+                let rest = rows.count - visible.count
+                Button(tr("続きの \(min(rest, Self.step)) 行を表示（残り \(rest) 行）", "Show \(min(rest, Self.step)) more rows (\(rest) left)")) { shown += Self.step }
+                    .buttonStyle(.plain).font(.ui(11)).foregroundColor(.secondary)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).strokeBorder(TrialTheme.controlBorder, lineWidth: 0.75))
     }
 }
 
@@ -233,20 +248,20 @@ private struct RemoteImage: View {
     let image: MarkdownImage
     let url: URL?
     let enlarge: (NSImage) -> Void
-    @State private var loaded: NSImage?
+    @State private var loaded: ReadmeThumbnail?
     @State private var failed = false
 
     private nonisolated static let maxBytes = 8_000_000
 
     var body: some View {
         if let loaded = loaded {
-            Button(action: { enlarge(loaded) }) {
-                Image(nsImage: loaded).resizable().scaledToFit()
-                    .frame(maxWidth: min(loaded.size.width, 150), maxHeight: 84, alignment: .topLeading)
+            Button(action: { if let full = NSImage(data: loaded.data) { enlarge(full) } }) {
+                Image(nsImage: loaded.image).resizable().scaledToFit()
+                    .frame(maxWidth: min(loaded.width, 150), maxHeight: 84, alignment: .topLeading)
                     .clipShape(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall))
                     .overlay(alignment: .bottomTrailing) {
                         // 押すと大きくなることの印（バッジのような小さい画像には、付けない）
-                        if loaded.size.width >= 150 {
+                        if loaded.width >= 150 {
                             Image(systemName: "plus.magnifyingglass").font(.ui(11)).foregroundColor(.white)
                                 .padding(4).background(Circle().fill(Color.black.opacity(0.6))).padding(5)
                         }
@@ -269,9 +284,8 @@ private struct RemoteImage: View {
     }
 
     /// 取得と画像への変換は、画面とは別の所で
-    private nonisolated static func fetchImage(_ url: URL) async -> NSImage? {
-        guard let data = await CappedDownload.get(url, maxBytes: maxBytes),
-              let img = NSImage(data: data), img.size.width > 0 else { return nil }
-        return img
+    private nonisolated static func fetchImage(_ url: URL) async -> ReadmeThumbnail? {
+        guard let data = await CappedDownload.get(url, maxBytes: maxBytes) else { return nil }
+        return ReadmeThumbnail.make(data)
     }
 }

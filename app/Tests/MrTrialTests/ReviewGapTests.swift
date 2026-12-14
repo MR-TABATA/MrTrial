@@ -33,6 +33,10 @@ final class ReviewGapTests: XCTestCase {
     func testTheAppItselfIsNeverPickedAsTheCore() {
         let all: (String) -> Bool = { _ in true }
         XCTAssertNotEqual(CoreRunner.locateCore(env: ["MRTRIAL_CORE_PATH": "/x/mrtrial"], executable: "/x/MrTrial", exists: all)?.lowercased(), "/x/mrtrial")
+        // 飛ばしたあとは、次の候補を返す
+        let found = CoreRunner.locateCore(env: ["MRTRIAL_CORE_PATH": "/x/mrtrial"], executable: "/x/MrTrial",
+                                          exists: { ["/x/mrtrial", "/opt/homebrew/bin/mrtrial"].contains($0) })
+        XCTAssertEqual(found, "/opt/homebrew/bin/mrtrial")
     }
 
     func testRemovingTheSelectedItemMovesTheSelection() throws {
