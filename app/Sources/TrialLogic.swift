@@ -1,0 +1,215 @@
+import Foundation
+
+/// core を呼ぶ口。試験では、偽物に差し替える（画面の状態の動きを、実機なしで確かめるため）
+protocol CoreRunning {
+    func run(args: [String], completion: @escaping (Bool, String) -> Void)
+    /// 中断できる実行。返す関数を呼ぶと、Ctrl-C と同じ合図を送る
+    func runCancellable(args: [String], completion: @escaping (Bool, String) -> Void) -> () -> Void
+}
+
+extension CoreRunning {
+    func runCancellable(args: [String], completion: @escaping (Bool, String) -> Void) -> () -> Void {
+        run(args: args, completion: completion)
+        return {}
+    }
+}
+
+extension CoreRunner: CoreRunning {}
+
+/// サーバー型の指定（窓の入力を、検査したもの）
+struct ServeSpec: Equatable {
+    let port: Int
+    let args: String
+}
+
+enum ServeParse: Equatable {
+    case ok(ServeSpec)
+    case invalid(String)
+}
+
+/// 画面が守るべき判断を、画面から切り離したもの（試験できるように）
+enum TrialRules {
+    /// 「端末で承認して実行」のボタンを出すか。隔離で実行でき、かつ、評価に injection の疑いが**無い**ときだけ。
+    /// （疑いがあると、評価が歪められている可能性があるので、窓からは実行させない。未知の値も、出さない側に倒す）
+    static func showRunButton(runnableInSandbox: Bool, injectionLevel: String) -> Bool {
+        runnableInSandbox && injectionLevel == "none"
+    }
+
+    /// 左の一覧の幅。覚えた幅（0 は、まだ動かしていない）を、窓に収まる範囲にする（詳細の幅を残す）
+    static func listWidth(stored: CGFloat, initial: CGFloat, total: CGFloat) -> CGFloat {
+        let upper = max(220, min(600, total - 460))
+        return min(max(stored > 0 ? stored : initial, 220), upper)
+    }
+
+    /// 追加パネルの入力が、登録か検索か。全部が URL か owner/repo の形なら登録（URL の良し悪しは core が判断する）
+    static func isRegistration(_ tokens: [String]) -> Bool {
+        !tokens.isEmpty && tokens.allSatisfy {
+            $0.contains("://") || $0.hasPrefix("github.com/")
+                || $0.range(of: #"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+        }
+    }
+
+    /// 訳す先の言語。中国語は字体の区別が要るので全体、ほかは言語の部分だけ
+    static func translationLang(_ preferred: String) -> String {
+        let primary = String(preferred.split(separator: "-").first ?? "")
+        return primary == "zh" ? preferred : primary
+    }
+
+    static func languageName(_ lang: String) -> String {
+        Locale(identifier: tr("ja_JP", "en_US")).localizedString(forIdentifier: lang) ?? lang
+    }
+
+    /// その言語の README か（ファイル名で判断）
+    static func isLocalizedReadme(_ path: String, lang: String) -> Bool {
+        let primary = String(lang.split(separator: "-").first ?? "").lowercased()
+        let codes = primary == "ja" ? ["ja", "jp"] : [primary]
+        let lower = path.lowercased().replacingOccurrences(of: "_", with: "-")
+        return codes.contains { c in
+            [".", "-"].contains { sep in lower.hasPrefix("readme\(sep)\(c).") || lower.hasPrefix("readme\(sep)\(c)-") }
+        }
+    }
+
+    /// 本文が、すでにその言語で書かれているか（文字の種類で分かる、日本語・韓国語・中国語だけ判断する）
+    static func isWritten(_ text: String, in lang: String) -> Bool {
+        let ranges: [ClosedRange<UInt32>]
+        switch lang.split(separator: "-").first.map(String.init) ?? "" {
+        case "ja": ranges = [0x3040...0x30FF]
+        case "ko": ranges = [0xAC00...0xD7A3]
+        case "zh": ranges = [0x4E00...0x9FFF]
+        default: return false
+        }
+        var hit = 0, letters = 0
+        for u in text.unicodeScalars.prefix(20_000) where u.properties.isAlphabetic {
+            letters += 1
+            if ranges.contains(where: { $0.contains(u.value) }) { hit += 1 }
+        }
+        return letters > 0 && hit * 10 > letters   // 1 割を超えれば、その言語の文章とみなす
+    }
+
+    struct ReadmeChoices {
+        let list: [TrialDetail.Readme]
+        /// 訳せる原文（ボタンを出すとき）
+        let translatable: TrialDetail.Readme?
+    }
+
+    /// README タブの並び: その言語の README → 保存してある訳 → 原文。どれも無ければ、訳すボタンを出す
+    static func readmeChoices(_ readmes: [TrialDetail.Readme], translations: [TrialDetail.Translation], lang: String) -> ReadmeChoices {
+        let en = lang.hasPrefix("en")
+        let local = readmes.filter { isLocalizedReadme($0.path, lang: lang) }
+        let others = readmes.filter { !isLocalizedReadme($0.path, lang: lang) }
+        let source = readmes.first { $0.path.lowercased() == "readme.md" } ?? readmes.first
+        let translated = translations.filter { $0.lang == lang }.map {
+            TrialDetail.Readme(path: tr("\($0.path)（\(languageName(lang))に翻訳）", "\($0.path) (translated into \(languageName(lang)))"), japanese: false, text: $0.text)
+        }
+        let list = local + translated + others
+        let needs = !en && local.isEmpty && translated.isEmpty && source.map { !isWritten($0.text, in: lang) } == true
+        return ReadmeChoices(list: list, translatable: needs ? source : nil)
+    }
+
+    /// 「怪しくないか」が、何を読んだ結果か。README とライセンスのほかを読んでいなければ、はっきり言う
+    static func readBasis(_ paths: [String]) -> (text: String, narrow: Bool) {
+        let code = paths.filter {
+            let name = ($0.split(separator: "/").last.map(String.init) ?? $0).lowercased()
+            return !name.hasPrefix("readme") && !name.hasPrefix("license") && !name.hasPrefix("copying")
+        }
+        if code.isEmpty {
+            return (tr("README などの説明だけを読んだ結果です。インストール時に何が動くかは、調べていません。", "Based only on the README and similar documents. What runs at install time has not been checked."), true)
+        }
+        let head = code.prefix(4).joined(separator: tr("、", ", "))
+        return (tr("読んだもの: README と \(head)\(code.count > 4 ? " ほか \(code.count - 4) 件" : "")。プログラム本体は読んでいません。", "Read: README and \(head)\(code.count > 4 ? " and \(code.count - 4) more" : ""). The program's source was not read."), false)
+    }
+
+    /// Web の評判を探す検索の URL（ブラウザで開くだけ）。リポジトリ名と持ち主で絞る
+    static func reviewSearchURL(repo: String, japanese: Bool) -> URL? {
+        let parts = repo.split(separator: "/").map(String.init)
+        guard parts.count == 2 else { return nil }
+        var c = URLComponents(string: "https://www.google.com/search")
+        c?.queryItems = [URLQueryItem(name: "q", value: "\"\(parts[1])\" \(parts[0]) \(japanese ? "使ってみた 評判" : "review")")]
+        return c?.url
+    }
+
+    /// サーバー型の入力を検査する。ポートは 1〜65535 の数字だけ。引数は、改行などの制御文字を含まない（空は、可）
+    static func parseServe(portText: String, argsText: String) -> ServeParse {
+        let p = portText.trimmingCharacters(in: .whitespaces)
+        guard !p.isEmpty, p.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(p), (1...65535).contains(n) else {
+            return .invalid(tr("ポートは、1〜65535 の数字で入れてください", "Enter a port from 1 to 65535"))
+        }
+        let a = argsText.trimmingCharacters(in: .whitespaces)
+        if a.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            return .invalid(tr("足す引数に、改行などの制御文字は使えません", "Extra arguments can't contain line breaks or control characters"))
+        }
+        return .ok(ServeSpec(port: n, args: a))
+    }
+
+    /// 端末にコピーさせるときの、シェル用の引用（単一引用符）
+    static func shQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// 実行中か（端末で進んでいる）
+    static func isLive(_ r: TrialDetail.Run) -> Bool { r.status == "running" && r.finished_at == nil }
+
+    /// サーバー型で、応答済みの実行中のときだけ、「ブラウザで開く」を出す
+    static func showOpenBrowser(_ r: TrialDetail.Run) -> Bool {
+        isLive(r) && r.mode == "serve" && r.ready_ms != nil && r.published_port != nil
+    }
+
+    static func serveURL(_ r: TrialDetail.Run) -> URL? {
+        guard r.mode == "serve", let p = r.published_port, (1024...65535).contains(p) else { return nil }
+        return URL(string: "http://127.0.0.1:\(p)/")
+    }
+
+    /// 詳細のタブ「実行の記録」の見出し。件数と、実行中の印
+    static func runsTabLabel(_ runs: [TrialDetail.Run]) -> String {
+        tr("実行の記録", "Runs") + (runs.isEmpty ? "" : "（\(runs.count)）") + (runs.contains(where: isLive) ? " ●" : "")
+    }
+
+    /// 実行中の実行（あれば、最新の 1 件）。詳細の上の帯に出す
+    static func liveRun(_ runs: [TrialDetail.Run]) -> TrialDetail.Run? { runs.first(where: isLive) }
+
+    /// サーバー型の 1 行の要約（公開したポート・応答までの時間・止めた理由）
+    static func serveSummary(_ r: TrialDetail.Run) -> String {
+        var bits: [String] = []
+        if let p = r.published_port { bits.append(tr("公開: 127.0.0.1:\(p)", "Published: 127.0.0.1:\(p)")) }
+        if let ms = r.ready_ms { bits.append(tr("応答まで \(String(format: "%.1f", Double(ms) / 1000)) 秒", "Replied after \(String(format: "%.1f", Double(ms) / 1000)) s")) }
+        if let s = r.stop_reason { bits.append(tr("止めた理由: \(stopReasonLabel(s))", "Stopped: \(stopReasonLabel(s))")) }
+        return bits.joined(separator: tr("・", " · "))
+    }
+
+    static func statusLabel(_ s: String) -> String {
+        ["ok": tr("成功", "OK"), "failed": tr("失敗", "Failed"), "aborted": tr("中断", "Stopped"), "running": tr("実行中", "Running"), "approved": tr("承認済み（未開始）", "Approved (not started)")][s] ?? s
+    }
+
+    static func cleanupLabel(_ c: String) -> String {
+        ["deleted": tr("片付け済み", "Cleaned up"), "leftover": tr("片付けに失敗", "Cleanup failed"), "pending": tr("片付け前", "Not cleaned yet")][c] ?? c
+    }
+
+    static func stopReasonLabel(_ s: String) -> String {
+        ["user": tr("本人が止めた", "Stopped by you"), "time": tr("時間の上限", "Time limit"), "died": tr("応答しなくなった", "Stopped responding"), "start_failed": tr("起動できなかった", "Didn't start"),
+         "not_ready": tr("応答しなかった", "Didn't respond"), "interrupted": tr("起動を待つ間に中断", "Interrupted while starting")][s] ?? s
+    }
+
+    /// core の時刻（UTC の ISO 8601）を、「12/12 16:15」の形にする。読めなければ、そのまま
+    static func localTime(_ iso: String?, timeZone: TimeZone = .current) -> String {
+        guard let iso = iso else { return "" }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let g = ISO8601DateFormatter()
+        guard let d = f.date(from: iso) ?? g.date(from: iso) else { return iso }
+        let out = DateFormatter()
+        out.locale = Locale(identifier: tr("ja_JP", "en_US"))
+        out.timeZone = timeZone
+        out.dateFormat = "M/d HH:mm"
+        return out.string(from: d)
+    }
+
+    /// `launch-script` の出力から、端末で開いてよいファイルのパスを取り出す。
+    /// core が作った起動用のファイル（絶対パス・`.command`・`/mrtrial-run-` を含む・実行権限あり）だけ。それ以外は nil
+    static func launchScriptPath(ok: Bool, output: String, isExecutable: (String) -> Bool) -> String? {
+        let path = output.split(separator: "\n").last.map(String.init) ?? ""
+        guard ok, path.hasPrefix("/"), path.hasSuffix(".command"), path.contains("/mrtrial-run-"), isExecutable(path) else {
+            return nil
+        }
+        return path
+    }
+}

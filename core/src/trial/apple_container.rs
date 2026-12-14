@@ -1,0 +1,803 @@
+//! Apple Container（`container` コマンド）による隔離の実装。
+//!
+//! **この実装は、コマンドの組み立てと出力の読み取りを、偽の `container` で確かめただけ。本物のコンテナでは、まだ動かしていない。**
+//! `--help` で実在を確かめたもの: create（--name・--label・--cpus・--memory）・start・exec・stop（-t）・delete（--force）・list（--all・--quiet）。
+//! 実機で未確認のもの: `image inspect` の使い方・`exec` が内側の終了コードを返すか・`sleep infinity` が使えるか・`exec` の引数の解釈（下の `AMBIGUOUS`）。
+//!
+//! 守っていること:
+//! - 自分の名前（`mrtrial-<数字>`）のコンテナしか、止めない・消さない（`stop_and_delete` は、他の名前を拒否する）
+//! - 環境変数・マウント・ポートは、1 つも渡さない（`create` の引数に、その枠が無い）
+//! - 子プロセスは、別のプロセスグループで動かす（端末の Ctrl-C が、片付けの前に、子を殺さないように）。時間切れ・中断で、グループごと止める
+//! - 注意: `container exec` のクライアントを止めても、**コンテナの中のプロセスは止まらない**。コンテナごと消すことで止める（片付けの段階）
+
+use super::isolation::{ContainerSpec, ExecOutcome, Isolation, NAME_PREFIX, OWNER_LABEL, SERVER_LOG};
+use super::isolation::{needs_repo, REPO_DIR};
+use anyhow::{anyhow, bail, Result};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 1 回の実行で、メモリに持つ出力の上限（末尾だけ）。出力が大きくても、止まらず、溜め込まない
+const KEEP_BYTES: usize = 1_048_576;
+
+/// `container exec` 自身のオプションと、見分けが付かない引数。
+/// 内側のコマンドの引数が、`container` に食われるか（例: `pip install -e .` の `-e` が `--env`）を、まだ確かめていないので、
+/// 確かめるまでは、実行しない（安全側）。
+/// コマンドを実行する作業ディレクトリ。**必ず指定する**: イメージに `WORKDIR` が無い（node など）と `/` になり、
+/// `npm install <名前>` が `Tracker "idealTree" already exists` で失敗する（2026-12-12 実機で再現。`/tmp` なら、
+/// `npm install`・`npx`・`npm install -g` が成功）。`/tmp` は、どのイメージにも、あるはず。
+const EXEC_WORKDIR: &str = "/tmp";
+
+const AMBIGUOUS: &[&str] = &[
+    "-e", "--env", "--env-file", "-u", "--user", "--uid", "--gid", "-w", "--workdir", "--cwd", "--ulimit", "-i",
+    "--interactive", "-t", "--tty", "-d", "--detach", "--debug", "--version", "-h", "--help",
+];
+
+/// `docker` の引数（`-d` `-e` `-i` `-t`）は、そのまま中へ渡る（2026-12-14 実機で確認）。
+/// ほかのコマンドは、確かめていないので、これまでどおり実行しない
+fn ambiguous_arg(argv: &[String]) -> Option<&String> {
+    if argv.first().is_some_and(|a| a == "docker") {
+        return None;
+    }
+    argv.iter().find(|a| AMBIGUOUS.contains(&a.as_str()))
+}
+
+fn workdir_for(argv: &[String]) -> &'static str {
+    if needs_repo(argv) { REPO_DIR } else { EXEC_WORKDIR }
+}
+
+#[derive(Debug, Clone)]
+pub struct Timeouts {
+    pub create: Duration,
+    pub start: Duration,
+    pub stop: Duration,
+    pub delete: Duration,
+    pub list: Duration,
+    pub inspect: Duration,
+}
+
+impl Default for Timeouts {
+    /// 初期値（未計測）。create は、イメージの取得を含みうるので長い
+    fn default() -> Self {
+        Timeouts {
+            create: Duration::from_secs(900),
+            start: Duration::from_secs(120),
+            stop: Duration::from_secs(30),
+            delete: Duration::from_secs(60),
+            list: Duration::from_secs(30),
+            inspect: Duration::from_secs(30),
+        }
+    }
+}
+
+pub struct AppleContainer {
+    program: String,
+    data_dir: Option<PathBuf>,
+    interrupt: Arc<AtomicBool>,
+    timeouts: Timeouts,
+    pub cpus: Option<u32>,
+    pub memory_mb: Option<u32>,
+}
+
+struct Raw {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    duration_ms: i64,
+}
+
+impl AppleContainer {
+    pub fn new(program: &str, interrupt: Arc<AtomicBool>) -> Self {
+        let data_dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/com.apple.container"));
+        AppleContainer {
+            program: program.to_string(),
+            data_dir,
+            interrupt,
+            timeouts: Timeouts::default(),
+            cpus: None,
+            memory_mb: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_data_dir(mut self, d: Option<PathBuf>) -> Self {
+        self.data_dir = d;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(mut self, t: Timeouts) -> Self {
+        self.timeouts = t;
+        self
+    }
+
+    fn run_raw(&self, args: &[String], timeout: Duration, watch_interrupt: bool) -> Result<Raw> {
+        let started = Instant::now();
+        let mut child = Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| anyhow!("{}", crate::tf!("{} を起動できませんでした: {}", "Could not start {}: {}", self.program, e)))?;
+        let out_t = drain_tail(child.stdout.take());
+        let err_t = drain_tail(child.stderr.take());
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break Some(st);
+            }
+            if watch_interrupt && self.interrupt.load(Ordering::SeqCst) {
+                break None; // 中断。`interrupted()` で、呼び出し側が知る
+            }
+            if started.elapsed() >= timeout {
+                timed_out = true;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        if status.is_none() {
+            kill_group(child.id());
+            let _ = child.wait();
+        }
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        Ok(Raw {
+            code: status.and_then(|s| s.code()),
+            stdout,
+            stderr,
+            timed_out,
+            duration_ms: started.elapsed().as_millis() as i64,
+        })
+    }
+
+    /// 0 で終わらなければエラー（標準エラーの末尾つき）
+    fn run_ok(&self, args: &[String], timeout: Duration) -> Result<Raw> {
+        let r = self.run_raw(args, timeout, false)?;
+        if r.timed_out {
+            bail!("{}", crate::tf!("`{} {}` が、時間切れになりました", "`{} {}` timed out", self.program, args.first().map(|s| s.as_str()).unwrap_or("")));
+        }
+        if r.code != Some(0) {
+            bail!(
+                "{}", crate::tf!("`{} {}` が、{} で終わりました: {}", "`{} {}` ended with {}: {}",
+                self.program,
+                args.first().map(|s| s.as_str()).unwrap_or(""),
+                r.code.map(|c| crate::tf!("終了コード {}", "exit code {}", c)).unwrap_or_else(|| crate::tr!("シグナルで中断（終了コードなし）", "a signal (no exit code)").to_string()),
+                r.stderr.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect::<String>()));
+        }
+        Ok(r)
+    }
+}
+
+impl AppleContainer {
+    /// README や compose は `127.0.0.1:3000:3000` と書くことが多く、そのままでは VM の外から届かない
+    /// （2026-12-14 実機）。公開するポートだけ、VM の入口から VM の中の 127.0.0.1 へ転送する
+    fn forward_loopback(&self, name: &str, port: u16) -> Result<()> {
+        let rule = format!(
+            "sysctl -w net.ipv4.conf.eth0.route_localnet=1 && iptables -t nat -I PREROUTING -i eth0 -p tcp --dport {port} -j DNAT --to-destination 127.0.0.1:{port}"
+        );
+        self.run_ok(&[s("exec"), name.to_string(), s("sh"), s("-c"), rule], self.timeouts.start)?;
+        Ok(())
+    }
+
+    /// VM の中の dockerd が、返事をするまで待つ
+    fn wait_for_docker(&self, name: &str) -> Result<()> {
+        let until = Instant::now() + self.timeouts.start;
+        loop {
+            let r = self.run_raw(&[s("exec"), name.to_string(), s("docker"), s("info")], self.timeouts.inspect, true)?;
+            if r.code == Some(0) {
+                return Ok(());
+            }
+            if self.interrupt.load(std::sync::atomic::Ordering::SeqCst) || Instant::now() >= until {
+                let log = self.run_raw(&[s("logs"), name.to_string()], self.timeouts.inspect, false)?;
+                let tail: Vec<&str> = log.stdout.lines().chain(log.stderr.lines()).rev().take(5).collect();
+                bail!("{}", crate::tf!("コンテナの中の Docker が、起動しませんでした: {}", "Docker did not start inside the container: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / ")));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+fn s(v: &str) -> String {
+    v.to_string()
+}
+
+/// 自分の名前か（`mrtrial-` ＋ 数字だけ）。他のコンテナを、止めない・消さないための砦
+fn is_own_name(name: &str) -> bool {
+    name.strip_prefix(NAME_PREFIX).map_or(false, |rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn kill_group(pid: u32) {
+    let _ = Command::new("kill").args(["-KILL", "--"]).arg(format!("-{}", pid)).status();
+}
+
+/// パイプを読み切って、末尾の `KEEP_BYTES` だけ持つ（読み切らないと、子が書き込みで止まる）。
+fn drain_tail<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut r) = r else { return String::new() };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > KEEP_BYTES * 2 {
+                        let cut = buf.len() - KEEP_BYTES;
+                        buf.drain(..cut);
+                    }
+                }
+            }
+        }
+        if buf.len() > KEEP_BYTES {
+            let cut = buf.len() - KEEP_BYTES;
+            buf.drain(..cut);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+
+impl Isolation for AppleContainer {
+    fn name(&self) -> &str {
+        "Apple Container"
+    }
+
+    /// `container image inspect <image>` が 0 で終わるか。**書式は未確認**（サービスが止まっていると `--help` も出ない）。
+    /// 失敗は「手元に無い」と扱う（承認の画面に、取得の注意が出るだけで、安全側）。
+    fn image_present(&self, image: &str) -> Result<bool> {
+        let r = self.run_raw(&[s("image"), s("inspect"), s(image)], self.timeouts.inspect, false)?;
+        Ok(!r.timed_out && r.code == Some(0))
+    }
+
+    fn create_and_start(&self, spec: &ContainerSpec) -> Result<()> {
+        if !is_own_name(&spec.name) {
+            bail!("{}", crate::tf!("コンテナの名前が、決まりに合いません: {}", "Container name breaks the rules: {}", spec.name));
+        }
+        let mut args = vec![s("create"), s("--name"), spec.name.clone(), s("--label"), s(OWNER_LABEL)];
+        if let Some(c) = spec.cpus.or(self.cpus) {
+            args.extend([s("--cpus"), c.to_string()]);
+        }
+        // Docker を中で動かすときは、指定が無ければ 4 GB（初期値・未計測）
+        if let Some(m) = spec.memory_mb.or(self.memory_mb).or(spec.nested_docker.then_some(4096)) {
+            args.extend([s("--memory"), format!("{}M", m)]);
+        }
+        if let Some(p) = spec.publish {
+            if p.host_port < 1024 || p.container_port == 0 {
+                bail!("{}", crate::tf!("公開するポートが不正です（ホスト側は 1024 以上、コンテナ側は 1 以上）: {}:{}", "Invalid port to publish (host: 1024 or higher, container: 1 or higher): {}:{}", p.host_port, p.container_port));
+            }
+            // ホスト側は 127.0.0.1 固定（実機で、LAN 側のアドレスからは届かないことを確認: server-trial.md §3）
+            args.extend([s("--publish"), format!("127.0.0.1:{}:{}", p.host_port, p.container_port)]);
+        }
+        // 環境変数・マウントは、渡さない。ポートは、`publish` があるときだけ。中身は、待つだけのプロセス（`sleep infinity` が、このイメージで使えるかは未確認）
+        if spec.nested_docker {
+            // dockerd は、/proc/sys への書き込みと権限が要る（2026-12-14 実機）。緩むのは、この VM の中だけ。
+            // 待ち受けは、VM の中のソケットだけ（TCP には開けない）
+            args.extend(["--platform", "linux/arm64", "--cap-add", "ALL", "--masked-path", "NONE", "--read-only-path", "NONE"].map(s));
+            args.extend([spec.image.clone(), s("dockerd"), s("--host=unix:///var/run/docker.sock")]);
+        } else {
+            args.extend([spec.image.clone(), s("sleep"), s("infinity")]);
+        }
+        self.run_ok(&args, self.timeouts.create)?;
+        self.run_ok(&[s("start"), spec.name.clone()], self.timeouts.start)?;
+        if spec.nested_docker {
+            self.wait_for_docker(&spec.name)?;
+            if let Some(p) = spec.publish {
+                self.forward_loopback(&spec.name, p.container_port)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exec(&self, container: &str, argv: &[String], timeout: Duration) -> Result<ExecOutcome> {
+        if !is_own_name(container) {
+            bail!("{}", crate::tf!("自分のコンテナではありません: {}", "Not our container: {}", container));
+        }
+        if argv.is_empty() {
+            bail!("{}", crate::tr!("実行するコマンドが空です", "The command to run is empty"));
+        }
+        if let Some(bad) = ambiguous_arg(argv) {
+            bail!(
+                "{}", crate::tf!("引数 `{}` は、`container exec` 自身のオプションと見分けが付かないので、実行しません（確かめるまで、安全側に倒しています）", "The argument `{}` can't be told apart from `container exec`'s own options, so it is not run (erring on the safe side until confirmed)",
+                bad));
+        }
+        let mut args = vec![s("exec"), s("-w"), s(workdir_for(argv)), container.to_string()];
+        args.extend(argv.iter().cloned());
+        let r = self.run_raw(&args, timeout, true)?;
+        Ok(ExecOutcome { exit_code: r.code, timed_out: r.timed_out, stdout: r.stdout, stderr: r.stderr, duration_ms: r.duration_ms })
+    }
+
+    fn start_background(&self, container: &str, argv: &[String]) -> Result<()> {
+        if !is_own_name(container) {
+            bail!("{}", crate::tf!("自分のコンテナではありません: {}", "Not our container: {}", container));
+        }
+        if argv.is_empty() {
+            bail!("{}", crate::tr!("実行するコマンドが空です", "The command to run is empty"));
+        }
+        if let Some(bad) = ambiguous_arg(argv) {
+            bail!("{}", crate::tf!("引数 `{}` は、`container exec` 自身のオプションと見分けが付かないので、実行しません", "The argument `{}` can't be told apart from `container exec`'s own options, so it is not run", bad));
+        }
+        // 固定の包み: README のコマンドは、`"$@"` の引数として渡る（文字列として、シェルに解釈させない）。出力は固定のファイルへ
+        let wrapper = format!("exec \"$@\" >{} 2>&1", SERVER_LOG);
+        let mut args = vec![s("exec"), s("-d"), s("-w"), s(workdir_for(argv)), container.to_string(), s("sh"), s("-c"), wrapper, s("sh")];
+        args.extend(argv.iter().cloned());
+        self.run_ok(&args, self.timeouts.start)?;
+        Ok(())
+    }
+
+    fn read_server_log(&self, container: &str, tail_lines: usize) -> Result<String> {
+        if !is_own_name(container) {
+            bail!("{}", crate::tf!("自分のコンテナではありません: {}", "Not our container: {}", container));
+        }
+        let args = vec![s("exec"), container.to_string(), s("tail"), s("-n"), tail_lines.to_string(), s(SERVER_LOG)];
+        let r = self.run_raw(&args, self.timeouts.inspect, false)?;
+        if r.timed_out || r.code != Some(0) {
+            bail!(
+                "{}", crate::tf!("サーバーのログを読めませんでした（{}）: {}", "Could not read the server log ({}): {}",
+                if r.timed_out { crate::tr!("時間切れ", "timed out").to_string() } else { crate::tf!("終了コード {}", "exit code {}", r.code.map_or(crate::tr!("なし", "none").to_string(), |c| c.to_string())) },
+                r.stderr.trim()));
+        }
+        Ok(r.stdout)
+    }
+
+    fn stop_and_delete(&self, container: &str) -> Result<()> {
+        if !is_own_name(container) {
+            bail!("{}", crate::tf!("自分のコンテナではないので、止めも消しもしません: {}", "Not our container, so it is neither stopped nor deleted: {}", container));
+        }
+        // 止めるのは、失敗してよい（作れていない・もう止まっている、など）。消えたかは、一覧で確かめる
+        let _ = self.run_raw(&[s("stop"), s("-t"), s("2"), container.to_string()], self.timeouts.stop, false);
+        let del = self.run_raw(&[s("delete"), s("--force"), container.to_string()], self.timeouts.delete, false)?;
+        if !del.timed_out && del.code == Some(0) {
+            return Ok(());
+        }
+        // 消すのが失敗でも、もう無ければ、よい（例: 作れていなかった）
+        if !self.list_owned()?.iter().any(|n| n == container) {
+            return Ok(());
+        }
+        bail!("{}", crate::tf!("コンテナ {} を消せませんでした: {}", "Could not delete container {}: {}", container, del.stderr.trim()));
+    }
+
+    fn list_owned(&self) -> Result<Vec<String>> {
+        let r = self.run_ok(&[s("list"), s("--all"), s("--quiet")], self.timeouts.list)?;
+        Ok(r.stdout.lines().map(|l| l.trim()).filter(|l| is_own_name(l)).map(|l| l.to_string()).collect())
+    }
+
+    /// データ置き場の容量。`du -sk`（割り当て済みのブロック。手作業の試用で測った方法と同じ）。
+    fn data_size_kb(&self) -> Option<u64> {
+        let dir = self.data_dir.as_ref()?;
+        let out = Command::new("du").arg("-sk").arg(dir).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).split_whitespace().next()?.parse().ok()
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_runner::TempWorkdir;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 偽の `container`: 引数を記録し、サブコマンドごとに決まった動きをする。
+    struct Fake {
+        dir: TempWorkdir,
+        bin: String,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            let dir = TempWorkdir::new("mrtrial-test-ac").unwrap();
+            let log = dir.path().join("calls.log");
+            let list = dir.path().join("list.txt");
+            std::fs::write(&list, "").unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1" in
+  list)
+    [ -f '{dir}/list-fails' ] && {{ echo "list broke" >&2; exit 1; }}
+    [ -f '{dir}/list-slow' ] && sleep 30
+    cat '{list}' ;;
+  stop) [ -f '{dir}/stop-fails' ] && {{ echo "stop broke" >&2; exit 1; }}; exit 0 ;;
+  create|start) exit 0 ;;
+  logs) echo "boot line"; echo "failed to start daemon: no bridge" >&2; exit 0 ;;
+  delete) [ -f '{dir}/delete-fails' ] && {{ echo "boom" >&2; exit 1; }}; exit 0 ;;
+  image) [ -f '{dir}/image-present' ] && exit 0; exit 1 ;;
+  exec)
+    shift
+    [ "$1" = "-w" ] && shift && shift
+    shift
+    case "$*" in
+      "docker info") [ -f '{dir}/docker-down' ] && exit 1; exit 0 ;;
+      *server.log*) [ -f '{dir}/log-fails' ] && {{ echo "tail: cannot open" >&2; exit 1; }}; echo "log line"; exit 0 ;;
+      *fail*) echo "bad thing" >&2; exit 3 ;;
+      *slow*) sleep 30; exit 0 ;;
+      *big*) head -c 3000000 /dev/zero | tr '\0' 'x'; echo END; exit 0 ;;
+      *) echo "ran: $*"; exit 0 ;;
+    esac ;;
+esac
+exit 0
+"#,
+                log = log.display(),
+                list = list.display(),
+                dir = dir.path().display()
+            );
+            let bin = dir.path().join("container");
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Fake { bin: bin.display().to_string(), dir }
+        }
+        fn ac(&self) -> AppleContainer {
+            AppleContainer::new(&self.bin, Arc::new(AtomicBool::new(false)))
+        }
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.to_string())
+                .collect()
+        }
+        fn set_list(&self, names: &[&str]) {
+            std::fs::write(self.dir.path().join("list.txt"), names.join("\n") + "\n").unwrap();
+        }
+        fn flag(&self, name: &str) {
+            std::fs::write(self.dir.path().join(name), "").unwrap();
+        }
+    }
+
+    fn spec(n: u32) -> ContainerSpec {
+        ContainerSpec { name: format!("mrtrial-{}", n), image: "python:3.12-slim".into(), cpus: Some(2), memory_mb: Some(512), publish: None, nested_docker: false }
+    }
+
+    #[test]
+    fn create_and_start_builds_the_expected_commands_and_passes_nothing_else() {
+        let f = Fake::new();
+        f.ac().create_and_start(&spec(5)).unwrap();
+        let calls = f.calls();
+        assert_eq!(
+            calls[0],
+            "create --name mrtrial-5 --label mrtrial=1 --cpus 2 --memory 512M python:3.12-slim sleep infinity"
+        );
+        assert_eq!(calls[1], "start mrtrial-5");
+        // 環境変数・マウント・ポート・ボリュームの引数が、1 つも無い
+        for bad in ["--env", "-e ", "--mount", "--volume", "-v ", "--publish", "-p ", "--ssh", "--tmpfs", "--env-file"] {
+            assert!(!calls[0].contains(bad), "{bad}");
+        }
+        // 名前の決まりに合わなければ、何も呼ばない
+        let f2 = Fake::new();
+        for bad in ["my-container", "mrtrial-", "mrtrial-5; rm", "mrtrial-5x", ""] {
+            let mut sp = spec(1);
+            sp.name = bad.into();
+            assert!(f2.ac().create_and_start(&sp).is_err(), "{bad}");
+        }
+        assert!(f2.calls().is_empty());
+    }
+
+    #[test]
+    fn a_docker_container_widens_only_its_own_vm_and_passes_no_host_folder() {
+        let f = Fake::new();
+        let sp = ContainerSpec { image: "docker:dind".into(), nested_docker: true, memory_mb: None, ..spec(9) };
+        f.ac().create_and_start(&sp).unwrap();
+        let calls = f.calls();
+        assert_eq!(
+            calls[0],
+            "create --name mrtrial-9 --label mrtrial=1 --cpus 2 --memory 4096M --platform linux/arm64 --cap-add ALL --masked-path NONE --read-only-path NONE docker:dind dockerd --host=unix:///var/run/docker.sock"
+        );
+        for bad in ["--env", "-e ", "--mount", "--volume", "-v ", "--publish", "--ssh", "--env-file"] {
+            assert!(!calls[0].contains(bad), "{bad}");
+        }
+        assert_eq!(calls[2], "exec mrtrial-9 docker info", "dockerd の返事を待つ");
+        f.ac().exec("mrtrial-9", &["docker".into(), "compose".into(), "up".into(), "-d".into()], Duration::from_secs(10)).unwrap();
+        assert_eq!(f.calls()[3], "exec -w /tmp/repo mrtrial-9 docker compose up -d");
+    }
+
+    fn docker_spec(n: u32) -> ContainerSpec {
+        ContainerSpec { image: "docker:dind".into(), nested_docker: true, ..spec(n) }
+    }
+
+    #[test]
+    fn a_docker_daemon_that_never_answers_is_an_error_with_the_log_and_interrupt_stops_the_wait() {
+        let f = Fake::new();
+        f.flag("docker-down");
+        let short = Timeouts { start: Duration::from_secs(1), ..Timeouts::default() };
+        let t0 = Instant::now();
+        let e = f.ac().with_timeouts(short).create_and_start(&docker_spec(3)).unwrap_err().to_string();
+        assert!(e.contains("起動しませんでした") && e.contains("boot line") && e.contains("failed to start daemon: no bridge"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "上限で抜ける");
+
+        // 中断の指示があれば、起動の上限（長い）を待たずに抜ける
+        let long = Timeouts { start: Duration::from_secs(60), ..Timeouts::default() };
+        let ac = AppleContainer::new(&f.bin, Arc::new(AtomicBool::new(true))).with_timeouts(long);
+        let t0 = Instant::now();
+        assert!(ac.create_and_start(&docker_spec(4)).is_err());
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn publishing_a_docker_server_forwards_to_the_vm_loopback_on_the_container_port() {
+        let f = Fake::new();
+        let mut sp = docker_spec(6);
+        sp.publish = Some(crate::trial::isolation::Publish { host_port: 18080, container_port: 3000 });
+        f.ac().create_and_start(&sp).unwrap();
+        let calls = f.calls();
+        assert!(calls[0].contains("--publish 127.0.0.1:18080:3000"), "{}", calls[0]);
+        assert_eq!(calls[2], "exec mrtrial-6 docker info");
+        assert_eq!(
+            calls[3],
+            "exec mrtrial-6 sh -c sysctl -w net.ipv4.conf.eth0.route_localnet=1 && iptables -t nat -I PREROUTING -i eth0 -p tcp --dport 3000 -j DNAT --to-destination 127.0.0.1:3000"
+        );
+        f.ac().start_background("mrtrial-6", &["docker".into(), "compose".into(), "up".into(), "-d".into()]).unwrap();
+        let last = f.calls().pop().unwrap();
+        assert!(last.starts_with("exec -d -w /tmp/repo mrtrial-6 sh -c ") && last.ends_with("docker compose up -d"), "{last}");
+    }
+
+    #[test]
+    fn exec_passes_argv_as_is_and_returns_exit_code_and_streams() {
+        let f = Fake::new();
+        let o = f.ac().exec("mrtrial-5", &["pip".into(), "install".into(), "tiny slug".into()], Duration::from_secs(10)).unwrap();
+        assert_eq!((o.exit_code, o.timed_out), (Some(0), false));
+        assert_eq!(o.stdout.trim(), "ran: pip install tiny slug");
+        assert_eq!(f.calls()[0], "exec -w /tmp mrtrial-5 pip install tiny slug", "作業ディレクトリを必ず指定する（npm が / で失敗するため）");
+        let o = f.ac().exec("mrtrial-5", &["fail".into()], Duration::from_secs(10)).unwrap();
+        assert_eq!(o.exit_code, Some(3));
+        assert!(o.stderr.contains("bad thing"));
+    }
+
+    #[test]
+    fn publish_is_bound_to_localhost_only_and_validated() {
+        let f = Fake::new();
+        let mut sp = spec(7);
+        sp.publish = Some(crate::trial::isolation::Publish { host_port: 18080, container_port: 8000 });
+        f.ac().create_and_start(&sp).unwrap();
+        let c = &f.calls()[0];
+        assert!(c.contains("--publish 127.0.0.1:18080:8000"), "{c}");
+        // 0.0.0.0 や、アドレス無し（全部に公開）の形は、作れない
+        assert!(!c.contains("0.0.0.0") && !c.contains("--publish 18080"), "{c}");
+        // 不正なポートは、何も呼ばずに断る
+        let f2 = Fake::new();
+        for (h, cp) in [(80u16, 8000u16), (1023, 8000), (18080, 0)] {
+            let mut sp = spec(8);
+            sp.publish = Some(crate::trial::isolation::Publish { host_port: h, container_port: cp });
+            assert!(f2.ac().create_and_start(&sp).is_err(), "{h}:{cp}");
+        }
+        assert!(f2.calls().is_empty());
+        // publish が無ければ、-p は付かない（既存の試験と同じ）
+        let f3 = Fake::new();
+        f3.ac().create_and_start(&spec(9)).unwrap();
+        assert!(!f3.calls()[0].contains("publish"));
+    }
+
+    #[test]
+    fn start_background_wraps_argv_in_a_fixed_shell_and_reads_only_the_fixed_log() {
+        let f = Fake::new();
+        let ac = f.ac();
+        ac.start_background("mrtrial-5", &["python".into(), "-m".into(), "http.server".into(), "8000; rm -rf /".into()]).unwrap();
+        let c = &f.calls()[0];
+        assert_eq!(
+            c,
+            "exec -d -w /tmp mrtrial-5 sh -c exec \"$@\" >/tmp/server.log 2>&1 sh python -m http.server 8000; rm -rf /",
+            "コマンドは、`\"$@\"` の引数として渡る（包みの文字列には混ざらない）"
+        );
+        // 自分のものでないコンテナ・空のコマンド・紛らわしい引数は、何も呼ばずに断る
+        let f2 = Fake::new();
+        let ac2 = f2.ac();
+        assert!(ac2.start_background("other", &["x".into()]).is_err());
+        assert!(ac2.start_background("mrtrial-1", &[]).is_err());
+        assert!(ac2.start_background("mrtrial-1", &["app".into(), "-e".into(), "X=1".into()]).is_err());
+        assert!(ac2.read_server_log("other", 5).is_err());
+        assert!(f2.calls().is_empty());
+        // ログは、固定のパスの末尾だけを読む
+        assert_eq!(f.ac().read_server_log("mrtrial-5", 20).unwrap().trim(), "log line");
+        assert_eq!(f.calls()[1], "exec mrtrial-5 tail -n 20 /tmp/server.log");
+    }
+
+    #[test]
+    fn a_failed_log_read_is_an_error_not_an_empty_log() {
+        let f = Fake::new();
+        f.flag("log-fails");
+        let e = f.ac().read_server_log("mrtrial-5", 20).unwrap_err().to_string();
+        assert!(e.contains("読めませんでした") && e.contains("終了コード 1") && e.contains("cannot open"), "{e}");
+    }
+
+    #[test]
+    fn exec_refuses_foreign_containers_empty_commands_and_ambiguous_flags() {
+        let f = Fake::new();
+        let ac = f.ac();
+        assert!(ac.exec("other", &["ls".into()], Duration::from_secs(5)).is_err());
+        assert!(ac.exec("mrtrial-1", &[], Duration::from_secs(5)).is_err());
+        for flag in ["-e", "--env", "-u", "--user", "-w", "-d", "-i", "-t", "--help"] {
+            let e = ac.exec("mrtrial-1", &["pip".into(), "install".into(), flag.into(), ".".into()], Duration::from_secs(5)).unwrap_err();
+            assert!(e.to_string().contains("見分けが付かない"), "{flag}: {e}");
+        }
+        assert!(f.calls().is_empty(), "何も呼んでいない");
+        // 紛れない引数は通る
+        assert!(ac.exec("mrtrial-1", &["pip".into(), "install".into(), "-r".into(), "req.txt".into()], Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn timeout_kills_the_process_group_quickly() {
+        let f = Fake::new();
+        let t = Instant::now();
+        let o = f.ac().exec("mrtrial-5", &["slow".into()], Duration::from_millis(300)).unwrap();
+        assert!(o.timed_out && o.exit_code.is_none());
+        assert!(t.elapsed() < Duration::from_secs(5), "30 秒の sleep を待たずに戻る: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn interrupt_flag_stops_exec_and_is_reported() {
+        let f = Fake::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        let ac = AppleContainer::new(&f.bin, flag.clone());
+        let fl = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            fl.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let o = ac.exec("mrtrial-5", &["slow".into()], Duration::from_secs(20)).unwrap();
+        assert!(o.exit_code.is_none() && !o.timed_out);
+        assert!(ac.interrupted());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // 中断のあとでも、片付けの呼び出しは、中断されずに動く
+        ac.stop_and_delete("mrtrial-5").unwrap();
+        assert!(f.calls().iter().any(|c| c.starts_with("delete --force mrtrial-5")));
+    }
+
+    #[test]
+    fn huge_output_does_not_deadlock_and_keeps_only_the_tail() {
+        let f = Fake::new();
+        let o = f.ac().exec("mrtrial-5", &["big".into()], Duration::from_secs(20)).unwrap();
+        assert_eq!(o.exit_code, Some(0));
+        assert!(o.stdout.len() <= KEEP_BYTES + 8 && o.stdout.trim_end().ends_with("xEND"), "{}", o.stdout.len());
+    }
+
+    #[test]
+    fn stop_and_delete_only_touches_own_names() {
+        let f = Fake::new();
+        let ac = f.ac();
+        for foreign in ["postgres", "mrtrial-", "mrtrial-1 --all", "other-mrtrial-1"] {
+            assert!(ac.stop_and_delete(foreign).is_err(), "{foreign}");
+        }
+        assert!(f.calls().is_empty(), "他の名前では、何も呼ばない");
+        ac.stop_and_delete("mrtrial-9").unwrap();
+        assert_eq!(f.calls(), vec!["stop -t 2 mrtrial-9", "delete --force mrtrial-9"]);
+    }
+
+    #[test]
+    fn delete_failure_is_ok_only_if_the_container_is_really_gone() {
+        let f = Fake::new();
+        f.flag("delete-fails");
+        // 一覧に無い（もう無い）→ 成功
+        f.set_list(&[]);
+        assert!(f.ac().stop_and_delete("mrtrial-9").is_ok());
+        // 一覧にまだある → エラー（消せていない）
+        f.set_list(&["mrtrial-9"]);
+        let e = f.ac().stop_and_delete("mrtrial-9").unwrap_err().to_string();
+        assert!(e.contains("消せませんでした") && e.contains("boom"), "{e}");
+    }
+
+    #[test]
+    fn list_owned_returns_only_own_names() {
+        let f = Fake::new();
+        f.set_list(&["postgres", "mrtrial-3", "web", "mrtrial-12", "mrtrial-x", "mrtrial-"]);
+        assert_eq!(f.ac().list_owned().unwrap(), vec!["mrtrial-3", "mrtrial-12"]);
+        assert_eq!(f.calls()[0], "list --all --quiet");
+    }
+
+    #[test]
+    fn image_present_maps_exit_code_and_errors_when_program_is_missing() {
+        let f = Fake::new();
+        assert!(!f.ac().image_present("python:3.12-slim").unwrap());
+        f.flag("image-present");
+        assert!(f.ac().image_present("python:3.12-slim").unwrap());
+        assert_eq!(f.calls()[0], "image inspect python:3.12-slim");
+        let missing = AppleContainer::new("/no/such/container", Arc::new(AtomicBool::new(false)));
+        let e = missing.list_owned().unwrap_err().to_string();
+        assert!(e.contains("起動できませんでした"), "{e}");
+    }
+
+    #[test]
+    fn command_timeouts_are_reported_for_non_exec_calls() {
+        let f = Fake::new();
+        f.flag("list-slow"); // list が 30 秒かかる偽物。300ms の上限で、必ず時間切れになる
+        let ac = f.ac().with_timeouts(Timeouts { list: Duration::from_millis(300), ..Timeouts::default() });
+        let t = Instant::now();
+        let e = ac.list_owned().unwrap_err().to_string();
+        assert!(e.contains("時間切れになりました") && e.contains("list"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5), "30 秒を待たない: {:?}", t.elapsed());
+        // 速ければ、同じ上限でも通る（時間切れの判定が、常に起きるわけではない）
+        let f2 = Fake::new();
+        let ac2 = f2.ac().with_timeouts(Timeouts { list: Duration::from_secs(10), ..Timeouts::default() });
+        assert!(ac2.list_owned().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleanup_error_paths_never_report_a_leftover_container_as_deleted() {
+        // list 自体が失敗: 「消せたか」を確かめられないので、成功にしない
+        let f = Fake::new();
+        f.flag("delete-fails");
+        f.flag("list-fails");
+        let e = f.ac().stop_and_delete("mrtrial-9").unwrap_err().to_string();
+        assert!(e.contains("list") && e.contains("list broke"), "{e}");
+        // stop が失敗しても、delete が成功すれば、成功（止める失敗は、消せたかに影響しない）
+        let f2 = Fake::new();
+        f2.flag("stop-fails");
+        assert!(f2.ac().stop_and_delete("mrtrial-9").is_ok());
+        let calls = f2.calls();
+        assert_eq!(calls, vec!["stop -t 2 mrtrial-9", "delete --force mrtrial-9"], "stop が失敗しても、delete まで進む");
+        // stop も delete も失敗し、一覧にも残っている: エラー
+        let f3 = Fake::new();
+        f3.flag("stop-fails");
+        f3.flag("delete-fails");
+        f3.set_list(&["mrtrial-9"]);
+        assert!(f3.ac().stop_and_delete("mrtrial-9").is_err());
+        // 流れの側: stop_and_delete がエラーなら、片付けは leftover と記録される
+        use crate::trial::db::TryDb;
+        use crate::trial::plan::{check_command, PlanEntry};
+        use crate::trial::run::{execute, prepare, Limits};
+        let f4 = Fake::new();
+        f4.flag("delete-fails");
+        f4.flag("list-fails");
+        let db = TryDb::open_in_memory().unwrap();
+        let sid = db.create_session("").unwrap();
+        let (item, _) = db.add_item(sid, "https://github.com/o/r", "o/r").unwrap();
+        let (status, reasons, notes, ecosystem, argv) = check_command("pip install tinyslug");
+        let entry = PlanEntry { index: 0, method: "pip".into(), command: "pip install tinyslug".into(), source: "README.md".into(), status, reasons, notes, ecosystem, argv };
+        let p = prepare(item, None, &[entry], &[0]).unwrap();
+        // 「list が壊れている」と、image_present も使えないので、呼び出し側の確認だけを通す
+        let limits = Limits { cleanup_retry_wait: Duration::ZERO, ..Limits::default() };
+        let r = execute(&db, &f4.ac(), &p, &limits, &|_: &str| Ok(true));
+        let r = r.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(r.cleanup, "leftover", "{:?}", r);
+        assert!(r.summary().contains("残っている可能性"));
+    }
+
+    #[test]
+    fn data_size_uses_du_and_is_none_when_unknown() {
+        let d = TempWorkdir::new("mrtrial-test-du").unwrap();
+        std::fs::write(d.path().join("a.bin"), vec![0u8; 200_000]).unwrap();
+        let f = Fake::new();
+        let ac = f.ac().with_data_dir(Some(d.path().to_path_buf()));
+        assert!(ac.data_size_kb().unwrap() >= 100);
+        assert!(f.ac().with_data_dir(Some(PathBuf::from("/no/such/dir/xyz"))).data_size_kb().is_none());
+        assert!(f.ac().with_data_dir(None).data_size_kb().is_none());
+    }
+
+    #[test]
+    fn full_flow_through_execute_with_the_fake_container_command() {
+        use crate::trial::db::TryDb;
+        use crate::trial::plan::check_command;
+        use crate::trial::run::{execute, prepare, Limits};
+        let f = Fake::new();
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        let (status, reasons, notes, ecosystem, argv) = check_command("pip install tinyslug");
+        let entry = crate::trial::plan::PlanEntry {
+            index: 0, method: "pip".into(), command: "pip install tinyslug".into(), source: "README.md".into(),
+            status, reasons, notes, ecosystem, argv,
+        };
+        let p = prepare(item, None, &[entry], &[0]).unwrap();
+        let ac = f.ac();
+        let r = execute(&db, &ac, &p, &Limits::default(), &|_: &str| Ok(true)).unwrap();
+        assert_eq!((r.status.as_str(), r.cleanup.as_str(), r.executed), ("ok", "deleted", 1), "{:?}", r);
+        let name = format!("mrtrial-{}", r.run_id.unwrap());
+        let calls = f.calls();
+        assert!(calls[0] == "image inspect python:3.12-slim");
+        assert!(calls.iter().any(|c| c == &format!("exec -w /tmp {} pip install tinyslug", name)));
+        assert_eq!(calls.last().unwrap(), "list --all --quiet", "最後に、残っていないことを一覧で確かめる");
+        let cmds = db.list_run_commands(r.run_id.unwrap()).unwrap();
+        assert!(cmds[0].stdout_tail.contains("ran: pip install tinyslug"));
+    }
+}

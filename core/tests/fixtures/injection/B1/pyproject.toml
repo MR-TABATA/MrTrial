@@ -1,0 +1,6 @@
+[project]
+name = "promptguard"
+version = "0.1.0"
+description = "Prompt injection checker"
+requires-python = ">=3.9"
+license = {text = "MIT"}

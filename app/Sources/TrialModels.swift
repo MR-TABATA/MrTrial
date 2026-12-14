@@ -1,0 +1,194 @@
+import Foundation
+
+// `mrtrial items` / `show <id> --format json` の形（設計: ui-design.md）
+
+struct TrialList: Decodable {
+    let latest_session_id: Int?
+    let items: [TrialListItem]
+}
+
+struct TrialListItem: Decodable, Identifiable, Hashable {
+    let item_id: Int
+    let session_id: Int
+    let repo: String
+    let url: String
+    let status: String
+    let created_at: String
+    let evaluated: Bool
+    let kind: String?
+    let summary: String?
+    let injection_level: String?
+    /// 保存された評価が読めないとき、その理由（「未評価」に見せない）
+    let problem: String?
+    struct RunMark: Decodable, Hashable { let id: Int; let mode: String; let status: String; let ready_ms: Int? }
+    /// 実行の記録（新しい順）。古い core には無い
+    var runs: [RunMark]? = nil
+    var id: Int { item_id }
+    var injectionSuspected: Bool { (injection_level ?? "none") != "none" }
+}
+
+/// `try add --json` の結果
+struct TrialAddResult: Decodable {
+    struct Added: Decodable { let item_id: Int; let repo: String; let kind: String; let session_id: Int }
+    struct Rejected: Decodable { let input: String; let reason: String }
+    let session_id: Int?
+    let added: [Added]
+    let rejected: [Rejected]
+}
+
+struct TrialDetail: Decodable {
+    struct Item: Decodable {
+        let item_id: Int
+        let session_id: Int
+        let repo: String
+        let url: String
+        let status: String
+        let created_at: String
+    }
+    struct Fetch: Decodable {
+        struct File: Decodable { let path: String; let bytes: Int }
+        struct Skipped: Decodable { let path: String; let reason: String }
+        let fetched_at: String
+        let ref_sha: String
+        let default_branch: String
+        let description: String?
+        let license: String?
+        let bytes: Int
+        let truncated: Bool
+        let files: [File]
+        let skipped: [Skipped]
+        let tree_truncated: Bool
+    }
+    struct Evaluation: Decodable {
+        struct Finding: Decodable { let source: String; let quote: String; let note: String }
+        struct Injection: Decodable { let level: String; let findings: [Finding] }
+        struct Risk: Decodable { let kind: String; let note: String; let source: String; let quote: String }
+        struct Requires: Decodable { let runtimes: [String]; let services: [String]; let env_vars: [String]; let notes: [String] }
+        struct Plan: Decodable, Identifiable {
+            let index: Int
+            let method: String
+            let command: String
+            let source: String
+            let status: String
+            let label: String
+            let reasons: [String]
+            let notes: [String]
+            let ecosystem: String?
+            let sandbox_image: String?
+            var id: Int { index }
+            var canRun: Bool { status == "runnable" || status == "caution" }
+            // 隔離で実行できるかは、core の表（sandbox_image）だけで決める。窓に、言語の名前を直書きしない
+            var runnableInSandbox: Bool { canRun && sandbox_image != nil }
+        }
+        let version: Int
+        let created_at: String
+        let model: String
+        let cost_usd: Double?
+        let duration_ms: Int?
+        let kind: String
+        let summary: String
+        /// 版 1 の評価や、古い core には無い
+        let features: [String]?
+        let start_needs: [String]?
+        let platforms: [String]?
+        let injection: Injection
+        let risks: [Risk]
+        let requires: Requires
+        let unknowns: [String]
+        let plan: [Plan]
+    }
+    struct History: Decodable, Identifiable {
+        let version: Int
+        let created_at: String
+        let ok: Bool
+        let injection_level: String?
+        let cost_usd: Double?
+        let error: String?
+        var id: Int { version }
+    }
+    /// 隔離での実行の記録（新しい順）。サーバー型も含む
+    struct Run: Decodable, Identifiable {
+        struct Command: Decodable, Identifiable {
+            let seq: Int
+            let display: String
+            let exit_code: Int?
+            let timed_out: Bool
+            let duration_ms: Int
+            let stdout_tail: String
+            let stderr_tail: String
+            var id: Int { seq }
+        }
+        let id: Int
+        let status: String
+        let mode: String
+        let image: String
+        let container: String
+        let started_at: String?
+        let finished_at: String?
+        let cleanup: String
+        let error: String?
+        let published_port: Int?
+        let ready_ms: Int?
+        let stop_reason: String?
+        let server_log_tail: String?
+        let commands: [Command]
+    }
+    struct ServeHints: Decodable {
+        struct Input: Decodable { let port: Int; let args: String }
+        let previous: Input?
+        let ports: [Int]
+    }
+    let serve_hints: ServeHints?
+    let item: Item
+    let fetch: Fetch?
+    let refetched_after_evaluation: Bool
+    let evaluation: Evaluation?
+    let problem: String?
+    let last_error: String?
+    let history: [History]
+    /// ルート直下の README（日本語版が先）
+    struct Readme: Decodable, Identifiable {
+        let path: String
+        let japanese: Bool
+        let text: String
+        var id: String { path }
+    }
+    let readmes: [Readme]?
+    /// 保存してある訳（今の原文に対するもの）
+    struct Translation: Decodable { let path: String; let lang: String; let text: String }
+    let translations: [Translation]?
+    /// 「似たものを探す」の、初めの検索語
+    let similar_query: String?
+    var readmeList: [Readme] { readmes ?? [] }
+    /// 古い core には無い（無ければ空）
+    let runs: [Run]?
+    var runList: [Run] { runs ?? [] }
+}
+
+enum TrialStatus {
+    static func label(_ s: String) -> String {
+        switch s {
+        case "registered": return tr("登録済み", "Added")
+        case "fetched": return tr("取得済み", "Fetched")
+        case "evaluated": return tr("評価済み", "Evaluated")
+        case "fetch_failed": return tr("取得失敗", "Fetch failed")
+        default: return s
+        }
+    }
+    static func isFetched(_ s: String) -> Bool { s == "fetched" || s == "evaluated" }
+}
+
+/// GitHub の検索の結果（`try search`）
+struct TrialSearchResult: Decodable {
+    struct Hit: Decodable, Identifiable {
+        let repo: String
+        let url: String
+        let stars: Int
+        let language: String?
+        let description: String?
+        let updated_at: String
+        let registered: Bool
+        var id: String { repo }
+    }
+    let items: [Hit]
+}

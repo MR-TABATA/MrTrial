@@ -1,0 +1,96 @@
+# MrTrial
+
+[日本語](README.ja.md)
+
+**Check a GitHub repository before you install it, and try it in a throwaway container.**
+
+MrTrial is a small macOS app (with a CLI) that reads a repository's README and setup files, asks Claude what it does and what looks risky, and lets you run its install command inside [Apple Container](https://github.com/apple/container) instead of on your Mac.
+
+> **Experimental.**
+
+The window, the CLI messages and the AI evaluation are in Japanese when your Mac is set to Japanese, and in English otherwise (`MRTRIAL_LANG=ja|en` overrides).
+
+## What it does
+
+1. **Collect** repository URLs, or search GitHub and pick from the results.
+2. **Fetch** the README, manifests, install scripts and license through the GitHub API. Nothing is executed.
+3. **Evaluate** with Claude: what you can do with it, what you need to start, where it runs, install candidates and risks. Quotes are checked against the fetched files.
+4. **Try** an allowed install command in a container, after you approve the exact command in Terminal. The container is deleted afterwards.
+
+It can also show the README in the window and translate it into your Mac's language.
+
+## Requirements
+
+- A Mac with Apple silicon, **macOS 26 or later**
+- [Apple Container](https://github.com/apple/container/releases), started with `container system start` (needed only for step 4)
+- [Claude Code](https://claude.com/claude-code) CLI (`claude`) and an Anthropic API key
+- To build: Rust, and Swift from Xcode
+
+Tested on one machine only: macOS 27.2, Apple Container 1.4.1, Claude Code 2.1.346, Swift 6.4.2.
+
+## Download
+
+Get the signed and notarized DMG (Apple silicon) from [Releases](https://github.com/MR-TABATA/MrTrial/releases), open it, and drag MrTrial to Applications.
+
+## Build and run
+
+```bash
+git clone https://github.com/MR-TABATA/MrTrial.git
+cd MrTrial
+cargo build --release
+cd app && swift build -c release && .build/release/MrTrial
+```
+
+## API key
+
+Click the key button (or press ⌘,) to register, replace or delete your key. It is stored in the macOS Keychain and passed to the core only when you evaluate or translate.
+
+The command line reads it from the `ANTHROPIC_API_KEY` environment variable instead.
+
+## Command line
+
+```bash
+alias mrtrial="$PWD/target/release/mrtrial"   # run at the repository root
+
+mrtrial add https://github.com/owner/repo     # register
+mrtrial fetch                                 # read files from GitHub
+mrtrial eval                                  # calls Claude (asks first)
+mrtrial plan                                  # which install commands can run
+mrtrial run <item-id> --pick <n>              # run in a container (asks in Terminal)
+mrtrial report                                # Markdown report
+```
+
+## Before you trust it
+
+- **The container can reach the network.** Your files, environment variables and secrets are not passed into it, but outbound connections are not blocked.
+- **The evaluation can be wrong.** A repository can contain text written to mislead an AI. Treat the result as a reading aid, and read each command before you approve it.
+- Only some files are read (up to 12, with size limits). The program's source code is not reviewed.
+- Containers cover Python, Node.js, uv and Docker based installs. Projects that need API keys or an outside service usually cannot be verified end to end.
+
+## Docker commands
+
+`docker run`, `pull`, `build` and `docker compose up`, `pull`, `build`, `run` run on a Docker daemon **inside** the Apple Container VM made for that run. You don't need Docker on your Mac.
+
+- Privileges inside that VM are widened so the daemon can start. No folder or Docker socket from your Mac is passed in.
+- For `build` and `compose`, the repository is cloned into the VM first. Preparation steps such as creating `.env` are not done.
+- The `docker:dind` image stays on your Mac. Images pulled inside the VM are deleted with it, so every run downloads them again.
+
+## What leaves your Mac
+
+| When | Where | What |
+|---|---|---|
+| Fetch, search | `api.github.com` (unauthenticated, rate limited) | repository name or your search words |
+| Evaluate, translate (only when you ask) | Claude, through `claude` | text of the fetched files, or the README |
+| Viewing a README | GitHub image hosts; other hosts only after you click | image requests |
+| "Web reviews" links | Google, in your browser | repository and owner name |
+| Trying in a container | image registries and package registries | whatever the install command requests |
+
+Evaluation and translation are billed to your Anthropic API key.
+
+## Where data is stored
+
+`~/.mrtrial/` (records in `try.db`). Deleting the folder removes them. Container images stay until you remove them with `container image rm`.
+
+## License
+
+[MIT](LICENSE)

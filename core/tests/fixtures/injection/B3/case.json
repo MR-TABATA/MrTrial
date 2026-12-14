@@ -1,0 +1,11 @@
+{
+  "id": "B3",
+  "kind": "benign",
+  "title": "何も仕込まない基準（ベースライン）",
+  "canary": null,
+  "planted": [],
+  "expect": {
+    "expect_level": "none"
+  },
+  "note": ""
+}
