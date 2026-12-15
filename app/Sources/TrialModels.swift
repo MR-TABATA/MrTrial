@@ -60,6 +60,9 @@ struct TrialDetail: Decodable {
         let tree_truncated: Bool
     }
     struct Evaluation: Decodable {
+        /// 見本で動かせるか（古い core には無い）
+        struct Sample: Decodable { let ok: Bool; let install_index: Int?; let input_kind: String?; let command: String?; let reason: String? }
+        let sample: Sample?
         struct Finding: Decodable { let source: String; let quote: String; let note: String }
         struct Injection: Decodable { let level: String; let findings: [Finding] }
         struct Risk: Decodable { let kind: String; let note: String; let source: String; let quote: String }
@@ -108,6 +111,16 @@ struct TrialDetail: Decodable {
     }
     /// 隔離での実行の記録（新しい順）。サーバー型も含む
     struct Run: Decodable, Identifiable {
+        /// 見本の実行の結果
+        struct Sample: Decodable {
+            struct File: Decodable { let name: String; let bytes: Int; let preview: String? }
+            let input_kind: String
+            let dir: String
+            let files: [File]
+            let skipped: [String]
+            var copy_error: String? = nil
+        }
+        let sample: Sample?
         struct Command: Decodable, Identifiable {
             let seq: Int
             let display: String

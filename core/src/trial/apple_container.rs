@@ -265,7 +265,13 @@ impl Isolation for AppleContainer {
             // ホスト側は 127.0.0.1 固定（実機で、LAN 側のアドレスからは届かないことを確認: server-trial.md §3）
             args.extend([s("--publish"), format!("127.0.0.1:{}:{}", p.host_port, p.container_port)]);
         }
-        // 環境変数・マウントは、渡さない。ポートは、`publish` があるときだけ。中身は、待つだけのプロセス（`sleep infinity` が、このイメージで使えるかは未確認）
+        if let Some(m) = &spec.sample {
+            for (dir, target, extra) in [(&m.input, super::sample::IN_DIR, ",readonly"), (&m.work, super::sample::OUT_DIR, "")] {
+                let d = dir.to_str().filter(|d| !d.contains(',')).ok_or_else(|| anyhow::anyhow!("{}", crate::tf!("このフォルダは、マウントできません（名前に「,」がある）: {}", "This folder can't be mounted (its name has a ',' in it): {}", dir.display())))?;
+                args.extend([s("--mount"), format!("type=bind,source={},target={}{}", d, target, extra)]);
+            }
+        }
+        // 環境変数は渡さない。マウントは、上の見本の 2 フォルダだけ。ポートは、`publish` があるときだけ。中身は、待つだけのプロセス（`sleep infinity` が、このイメージで使えるかは未確認）
         if spec.nested_docker {
             // dockerd は、/proc/sys への書き込みと権限が要る（2026-12-14 実機）。緩むのは、この VM の中だけ。
             // 待ち受けは、VM の中のソケットだけ（TCP には開けない）
@@ -447,7 +453,7 @@ exit 0
     }
 
     fn spec(n: u32) -> ContainerSpec {
-        ContainerSpec { name: format!("mrtrial-{}", n), image: "python:3.12-slim".into(), cpus: Some(2), memory_mb: Some(512), publish: None, nested_docker: false }
+        ContainerSpec { name: format!("mrtrial-{}", n), image: "python:3.12-slim".into(), cpus: Some(2), memory_mb: Some(512), publish: None, nested_docker: false, sample: None }
     }
 
     #[test]
@@ -490,6 +496,17 @@ exit 0
         assert_eq!(calls[2], "exec mrtrial-9 docker info", "dockerd の返事を待つ");
         f.ac().exec("mrtrial-9", &["docker".into(), "compose".into(), "up".into(), "-d".into()], Duration::from_secs(10)).unwrap();
         assert_eq!(f.calls()[3], "exec -w /tmp/repo mrtrial-9 docker compose up -d");
+    }
+
+    #[test]
+    fn sample_mounts_are_read_only_input_and_one_work_folder() {
+        let sp = ContainerSpec { sample: Some(super::super::isolation::SampleMounts { input: "/a/in".into(), work: "/a/work".into() }), ..spec(3) };
+        let f = Fake::new();
+        f.ac().create_and_start(&sp).unwrap();
+        let create = f.calls()[0].clone();
+        assert!(create.contains("--mount type=bind,source=/a/in,target=/trial/in,readonly --mount type=bind,source=/a/work,target=/trial/out python"), "{create}");
+        let bad = ContainerSpec { sample: Some(super::super::isolation::SampleMounts { input: "/a,b/in".into(), work: "/a/work".into() }), ..spec(4) };
+        assert!(f.ac().create_and_start(&bad).is_err(), "区切り文字のあるフォルダは、マウントしない");
     }
 
     fn docker_spec(n: u32) -> ContainerSpec {

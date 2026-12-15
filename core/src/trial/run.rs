@@ -10,8 +10,9 @@
 
 use super::db::{NewRun, TryDb};
 use super::eval::fnv1a_hex;
-use super::isolation::{image_for, needs_repo, ContainerSpec, Isolation, Publish, DOCKER_IMAGE, NAME_PREFIX, REPO_DIR};
+use super::isolation::{image_for, needs_repo, ContainerSpec, Isolation, Publish, SampleMounts, DOCKER_IMAGE, NAME_PREFIX, REPO_DIR};
 use super::plan::{PlanEntry, Status};
+use super::sample::{self, SampleDirs, SamplePlan, SampleRecord};
 use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,18 @@ pub struct Prepared {
     pub serve: Option<ServeOpts>,
     /// サーバー型: 本人が、サーバーのコマンドの末尾に足した引数（README のコマンドとの違い。承認の画面に出す）
     pub serve_extra: Vec<String>,
+    /// 見本の実行
+    pub sample: Option<SampleRun>,
+}
+
+/// 見本の実行: 1 件目がインストール、そのあと確認（失敗しても先へ進む）、最後が使用例
+#[derive(Debug, Clone)]
+pub struct SampleRun {
+    pub kind: sample::InputKind,
+    /// 実行ごとのフォルダを作る場所
+    pub root: std::path::PathBuf,
+    /// 失敗しても、先へ進むコマンドの番号（0 始まり）
+    pub checks: std::ops::Range<usize>,
 }
 
 /// サーバー型で公開するポート（ホスト側は `127.0.0.1` 固定）
@@ -87,9 +100,10 @@ impl Prepared {
     /// 承認の目印。公開するポートも含める（承認した画面と、実行する内容が違わないように）
     pub fn expected_hash(&self) -> String {
         let base = approval_hash(&self.image, &self.commands);
-        match self.serve {
-            None => base,
-            Some(s) => fnv1a_hex(&format!("{}|serve={}:{}", base, s.host_port, s.container_port)),
+        match (self.serve, &self.sample) {
+            (Some(s), _) => fnv1a_hex(&format!("{}|serve={}:{}", base, s.host_port, s.container_port)),
+            (None, Some(x)) => fnv1a_hex(&format!("{}|sample={}", base, x.kind.as_str())),
+            (None, None) => base,
         }
     }
 
@@ -103,6 +117,27 @@ impl Prepared {
         self.displays.insert(0, shell_display(&clone));
         self.cautions.insert(0, vec![crate::tr!("MrTrial が足した手順（build と compose には、リポジトリの中身が要る）", "Added by MrTrial (build and compose need the repository's files)").into()]);
         self.commands.insert(0, clone);
+        self.hash = self.expected_hash();
+        self
+    }
+
+    /// 見本の実行にする: インストールのあとに、読み込みと `--help` の確認、差し替えた使用例を足す。目印を作り直す
+    pub fn with_sample(mut self, plan: &SamplePlan, root: std::path::PathBuf) -> Self {
+        let mut add = |argv: Vec<String>, note: &str| {
+            self.displays.push(shell_display(&argv));
+            self.cautions.push(vec![note.to_string()]);
+            self.commands.push(argv);
+        };
+        let first = 1;
+        if let Some(d) = &plan.dist {
+            add(sample::import_check(d), crate::tr!("MrTrial が足した確認: 入れたパッケージを読み込む（失敗しても、次へ進む）", "Check added by MrTrial: import the installed package (continues even if it fails)"));
+        }
+        add(plan.help.clone(), crate::tr!("MrTrial が足した確認: --help（失敗しても、次へ進む）", "Check added by MrTrial: --help (continues even if it fails)"));
+        let checks = first..self.commands.len();
+        self.displays.push(shell_display(&plan.argv));
+        self.cautions.push(vec![crate::tr!("README の使用例の、入力と出力先を差し替えたもの", "The README's usage example with the input and output replaced").to_string()]);
+        self.commands.push(plan.argv.clone());
+        self.sample = Some(SampleRun { kind: plan.kind, root, checks });
         self.hash = self.expected_hash();
         self
     }
@@ -244,6 +279,7 @@ pub fn prepare(item_id: i64, evaluation_id: Option<i64>, entries: &[PlanEntry], 
         hash,
         serve: None,
         serve_extra: vec![],
+        sample: None,
     })
 }
 
@@ -282,6 +318,11 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
             sv.container_port,
             limits.ready_limit(&p.image).as_secs(),
             limits.hold_max.as_secs()
+        ));
+    } else if let Some(x) = &p.sample {
+        s.push_str(&crate::tf!("  渡すもの: 見本のファイル {}（読み取り専用）と、空の出力フォルダだけ。あなたのファイル・環境変数・秘密・ポートは、渡しません\n  出力: 終わったら、普通のファイルで決まった種類のものだけを、{} の下の results へ写します（リンクや実行できるファイルは、写しません）\n", "  Passed in: only the sample file {} (read-only) and an empty output folder. None of your files, environment variables, secrets or ports\n  Output: afterwards, only plain files of known kinds are copied to results under {} (no links or runnable files)\n",
+            x.kind.file_name(),
+            x.root.display()
         ));
     } else {
         s.push_str(crate::tr!("  渡すもの: 何もなし（環境変数・秘密・ホストのフォルダ・ポートは、渡しません）\n", "  Passed in: nothing (no environment variables, secrets, host folders or ports)\n"));
@@ -482,7 +523,19 @@ pub fn execute_with(
     let n_setup = if p.serve.is_some() { p.commands.len() - 1 } else { p.commands.len() };
 
     let publish = p.serve.map(|s| Publish { host_port: s.host_port, container_port: s.container_port });
-    let spec = ContainerSpec { name: name.clone(), image: p.image.clone(), cpus: None, memory_mb: None, publish, nested_docker: p.image == DOCKER_IMAGE };
+    let dirs = match &p.sample {
+        None => None,
+        Some(x) => match SampleDirs::create(&x.root, run_id, x.kind) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                let m = crate::tf!("見本のフォルダを作れませんでした: {:#}", "Could not create the sample folders: {:#}", e);
+                db.finish_run(run_id, "failed", Some(&m), None, "deleted")?;
+                bail!(m);
+            }
+        },
+    };
+    let mounts = dirs.as_ref().map(|d| SampleMounts { input: d.input.clone(), work: d.work.clone() });
+    let spec = ContainerSpec { name: name.clone(), image: p.image.clone(), cpus: None, memory_mb: None, publish, nested_docker: p.image == DOCKER_IMAGE, sample: mounts };
     match iso.create_and_start(&spec) {
         Err(e) => {
             status = "failed";
@@ -528,6 +581,15 @@ pub fn execute_with(
                             status = "aborted";
                             error = Some(crate::tf!("{} 番目のコマンドの実行中に中断されました", "Interrupted while running command {}", i + 1));
                             break;
+                        }
+                        // 見本の実行: インストールが通ったら「入った」と記録する。確認の失敗は、先へ進む
+                        if let Some(x) = &p.sample {
+                            if i + 1 == x.checks.start && o.exit_code == Some(0) && !o.timed_out {
+                                db.mark_sample(run_id)?;
+                            }
+                            if x.checks.contains(&i) {
+                                continue;
+                            }
                         }
                         if o.timed_out {
                             status = "failed";
@@ -631,6 +693,25 @@ pub fn execute_with(
         gone = clean(iso);
     }
     let cleanup = if gone { "deleted" } else { "leftover" };
+    // コンテナが消えたあとで、出力を写す（残っていると、写している間に書き換えられる）
+    if let (Some(x), Some(d)) = (&p.sample, &dirs) {
+        let mut record = SampleRecord { input_kind: x.kind.as_str().into(), dir: d.results.to_string_lossy().into_owned(), ..Default::default() };
+        let collected = if gone {
+            sample::collect_results(&d.work, &d.results).map(|(files, skipped)| {
+                record.files = files;
+                record.skipped = skipped;
+            }).and_then(|_| Ok(std::fs::remove_dir_all(&d.work)?))
+        } else {
+            Err(anyhow::anyhow!("{}", crate::tr!("コンテナが残っているので、出力は写していません", "The container still exists, so the output was not copied")))
+        };
+        if let Err(e) = collected {
+            status = "failed";
+            record.copy_error = Some(format!("{:#}", e));
+            let m = crate::tf!("出力を写せませんでした: {:#}", "Could not copy the output: {:#}", e);
+            error = Some(error.map_or(m.clone(), |prev| crate::tf!("{}／{}", "{} / {}", prev, m)));
+        }
+        db.set_sample_record(run_id, &serde_json::to_string(&record)?)?;
+    }
     let size_after = iso.data_size_kb().map(|v| v as i64);
     db.finish_run(run_id, status, error.as_deref(), size_after, cleanup)?;
 

@@ -373,6 +373,21 @@ final class TrialViewModel: ObservableObject {
         launch(item, index: index, serve: nil)
     }
 
+    /// 見本の実行も、承認は端末で行う
+    func runSampleInTerminal(_ item: TrialListItem, index: Int) {
+        launch(item, index: index, serve: nil, sample: true)
+    }
+
+    func openResults(_ sample: TrialDetail.Run.Sample) {
+        var isDir: ObjCBool = false
+        guard let url = TrialRules.resultsFolder(sample.dir),
+              FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            fail(tr("結果のフォルダがありません", "The results folder is missing"), full: sample.dir)
+            return
+        }
+        if !opener(url) { fail(tr("結果のフォルダを開けませんでした", "Couldn't open the results folder"), full: sample.dir) }
+    }
+
     func openServeForm(_ item: TrialListItem, index: Int) {
         var draft = ServeDraft(itemId: item.item_id, index: index)
         // 前に応答があった入力があれば、それを最初から入れる。無ければ、README のポート
@@ -443,10 +458,20 @@ final class TrialViewModel: ObservableObject {
         loadDetail(id)
     }
 
-    private func launch(_ item: TrialListItem, index: Int, serve: ServeSpec?) {
+    func openResultFile(_ sample: TrialDetail.Run.Sample, name: String) {
+        guard let url = TrialRules.resultFile(sample.dir, name: name),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({ $0.isRegularFile == true && $0.isSymbolicLink != true }) == true else {
+            fail(tr("結果のファイルがありません", "The result file is missing"), full: sample.dir + "/" + name)
+            return
+        }
+        if !opener(url) { fail(tr("結果のファイルを開けませんでした", "Couldn't open the result file"), full: url.path) }
+    }
+
+    private func launch(_ item: TrialListItem, index: Int, serve: ServeSpec?, sample: Bool = false) {
         guard !isBusy else { return }
         banner = nil
         var a = ["launch-script", String(item.item_id), "--pick", String(index)]
+        if sample { a.append("--sample") }
         if let s = serve {
             a += ["--serve", String(s.port)]
             if !s.args.isEmpty { a.append("--serve-args=" + s.args) }

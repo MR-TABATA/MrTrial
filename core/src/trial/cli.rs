@@ -125,6 +125,9 @@ pub enum TryCmd {
         /// Command numbers from `mrtrial plan`, comma separated / 実行するコマンドの番号（`mrtrial plan` の # の番号。カンマ区切り）
         #[arg(long, required = true, value_delimiter = ',')]
         pick: Vec<usize>,
+        /// Process a bundled sample file with the README's usage example / 見本のファイルを、README の使用例で処理する
+        #[arg(long, conflicts_with = "serve")]
+        sample: bool,
         /// container executable / 呼ぶ container の実行ファイル
         #[arg(long, default_value = "container")]
         container: String,
@@ -202,6 +205,9 @@ pub enum TryCmd {
         /// Command numbers from `mrtrial plan` / 実行するコマンドの番号（`mrtrial plan` の # の番号。カンマ区切り）
         #[arg(long, required = true, value_delimiter = ',')]
         pick: Vec<usize>,
+        /// Process a bundled sample file / 見本の実行にする（`mrtrial run --sample` と同じ）
+        #[arg(long, conflicts_with = "serve")]
+        sample: bool,
         /// Server mode: container port / サーバー型にする（`mrtrial run --serve` と同じ）。コンテナ側のポート
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         serve: Option<u16>,
@@ -263,7 +269,7 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             }
             Ok(())
         }
-        TryCmd::Run { item_id, pick, container, cpus, memory_mb, timeout_secs, total_secs, serve, serve_args } => {
+        TryCmd::Run { item_id, pick, sample, container, cpus, memory_mb, timeout_secs, total_secs, serve, serve_args } => {
             let mut limits = RunLimits::default();
             if let Some(t) = timeout_secs {
                 limits.per_command = std::time::Duration::from_secs(t);
@@ -299,6 +305,13 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             };
             let extra: Vec<String> = serve_args.as_deref().unwrap_or("").split_whitespace().map(|s| s.to_string()).collect();
             let report = tokio::task::spawn_blocking(move || match serve {
+                None if sample => {
+                    let report = cmd_run_sample(&db, item_id, &pick, &ac, &limits, &confirm)?;
+                    if let Some(id) = report.run_id {
+                        print!("{}", render_sample_result(&db, id)?);
+                    }
+                    Ok(report)
+                }
                 None => cmd_run(&db, item_id, &pick, &ac, &limits, &confirm),
                 Some(cp) => {
                     let probe = |port: u16| http_probe(port);
@@ -354,9 +367,13 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             print!("{}", render_preview_json(http, &repo)?);
             Ok(())
         }
-        TryCmd::LaunchScript { item_id, pick, serve, serve_args } => {
+        TryCmd::LaunchScript { item_id, pick, sample, serve, serve_args } => {
             let ls = serve.map(|port| LaunchServe { port, args: serve_args.unwrap_or_default() });
-            let script = cmd_launch_script(&db, &path, args.db.is_some(), item_id, &pick, ls.as_ref())?;
+            let script = if sample {
+                cmd_launch_sample_script(&db, &path, args.db.is_some(), item_id, &pick)?
+            } else {
+                cmd_launch_script(&db, &path, args.db.is_some(), item_id, &pick, ls.as_ref())?
+            };
             println!("{}", script.display());
             Ok(())
         }
@@ -413,6 +430,15 @@ fn plan_for_item(db: &TryDb, item_id: i64) -> Result<ItemPlan> {
 pub struct LaunchServe {
     pub port: u16,
     pub args: String,
+}
+
+pub fn cmd_launch_sample_script(db: &TryDb, db_path: &std::path::Path, db_given: bool, item_id: i64, picks: &[usize]) -> Result<PathBuf> {
+    prepare_sample(db, item_id, picks)?; // 試せない品目・番号違いは、端末を開く前にエラー
+    let script = cmd_launch_script(db, db_path, db_given, item_id, picks, None)?;
+    let body = std::fs::read_to_string(&script)?;
+    let run = format!(" run {} --pick {}", item_id, picks.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    std::fs::write(&script, body.replacen(&run, &format!("{} --sample", run), 1))?;
+    Ok(script)
 }
 
 pub fn cmd_launch_script(db: &TryDb, db_path: &std::path::Path, db_given: bool, item_id: i64, picks: &[usize], serve: Option<&LaunchServe>) -> Result<PathBuf> {
@@ -523,6 +549,64 @@ fn prepare_for_item(db: &TryDb, item_id: i64, picks: &[usize]) -> Result<crate::
         ));
     }
     Ok(prepared)
+}
+
+/// 見本の実行の準備。`picks` は、見本の実行に使うインストールの候補 1 つ
+fn prepare_sample(db: &TryDb, item_id: i64, picks: &[usize]) -> Result<crate::trial::run::Prepared> {
+    let ip = plan_for_item(db, item_id)?;
+    let latest = db.latest_fetch(item_id)?;
+    let (fetch, _) = fetch_used_for_report(db, &latest, &Some(ip.row.clone()))?;
+    let files = match &fetch {
+        Some(f) => db.fetch_files(f.id)?,
+        None => vec![],
+    };
+    let sp = super::sample::sample_plan(&ip.ev, ip.row.schema_version, &files, &ip.plan).map_err(|why| anyhow!("{}", crate::tf!("見本では試せません: {}", "Can't try with a sample: {}", why)))?;
+    if picks != [sp.install_index] {
+        bail!("{}", crate::tf!("見本の実行で使う入れ方は、番号 {} です", "The sample run installs with entry number {}", sp.install_index));
+    }
+    let db_path = db.file_path().ok_or_else(|| anyhow!("{}", crate::tr!("記録の置き場が分かりません", "Could not tell where the records are")))?;
+    let root = std::path::absolute(&db_path)?.with_file_name("sample-runs");
+    Ok(prepare_for_item(db, item_id, picks)?.with_sample(&sp, root))
+}
+
+pub fn cmd_run_sample(db: &TryDb, item_id: i64, picks: &[usize], iso: &dyn Isolation, limits: &RunLimits, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<RunReport> {
+    let prepared = prepare_sample(db, item_id, picks)?;
+    execute(db, iso, &prepared, limits, confirm)
+}
+
+/// 端末に出す、見本の実行の結果。合否は付けない
+pub fn render_sample_result(db: &TryDb, run_id: i64) -> Result<String> {
+    let mut s = String::new();
+    for c in db.list_run_commands(run_id)? {
+        s.push_str(&crate::tf!("  {}. 終了コード {}\n", "  {}. exit code {}\n", c.seq + 1, c.exit_code.map_or("-".to_string(), |x| x.to_string())));
+    }
+    if let Some(c) = db.list_run_commands(run_id)?.last() {
+        if !c.stdout_tail.trim().is_empty() {
+            s.push_str(crate::tr!("最後のコマンドの出力（末尾）:\n", "Output of the last command (tail):\n"));
+            for line in sanitize_for_terminal(&crate::trial::run::tail_chars(&c.stdout_tail, 1500)).lines() {
+                s.push_str(&format!("  | {}\n", line));
+            }
+        }
+    }
+    let Some(json) = db.sample_record(run_id)? else { return Ok(s) };
+    let r: super::sample::SampleRecord = serde_json::from_str(&json)?;
+    if let Some(e) = &r.copy_error {
+        s.push_str(&crate::tf!("出力を写せませんでした（できたかどうかは、分かりません）: {}\n", "Could not copy the output (whether anything was produced is unknown): {}\n", sanitize_for_terminal(e)));
+        return Ok(s);
+    }
+    s.push_str(&crate::tf!("できたファイル（{} 件）: {}\n", "Files produced ({}): {}\n", r.files.len(), r.dir));
+    for f in &r.files {
+        s.push_str(&format!("  - {} ({} bytes)\n", sanitize_for_terminal(&f.name), f.bytes));
+        if let Some(t) = super::sample::text_preview(std::path::Path::new(&r.dir), &f.name, 1500) {
+            for line in sanitize_for_terminal(&t).lines() {
+                s.push_str(&format!("      | {}\n", line));
+            }
+        }
+    }
+    if !r.skipped.is_empty() {
+        s.push_str(&crate::tf!("写さなかったもの: {}\n", "Not copied: {}\n", sanitize_for_terminal(&r.skipped.join(", "))));
+    }
+    Ok(s)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1317,10 +1401,14 @@ fn serve_hints_json(db: &TryDb, item_id: i64, files: &[super::github::FetchedFil
 }
 
 /// 品目の実行の記録（新しい順）。窓の「実行の記録」の節に出す
+/// 詳細に中身の先頭を入れる、結果ファイルの数
+const PREVIEW_FILES: usize = 5;
+
 fn runs_json(db: &TryDb, item_id: i64) -> Result<Vec<serde_json::Value>> {
     let mut ids = db.list_runs(item_id)?;
     ids.reverse();
     let mut out = Vec::new();
+    let mut previewed = false;
     for id in ids {
         let Some(r) = db.get_run(id)? else { continue };
         let cmds: Vec<serde_json::Value> = db
@@ -1334,7 +1422,19 @@ fn runs_json(db: &TryDb, item_id: i64) -> Result<Vec<serde_json::Value>> {
                 })
             })
             .collect();
+        let sample = db.sample_record(id)?.and_then(|j| serde_json::from_str::<super::sample::SampleRecord>(&j).ok()).map(|x| {
+            let dir = std::path::PathBuf::from(&x.dir);
+            // 古い実行の中身は読み直さない（実行が増えても、詳細が遅くならないように）
+            let previews = if std::mem::replace(&mut previewed, true) { 0 } else { PREVIEW_FILES };
+            serde_json::json!({
+                "copy_error": x.copy_error.as_deref().map(shown),
+                "input_kind": x.input_kind, "dir": x.dir,
+                "files": x.files.iter().enumerate().map(|(i, f)| serde_json::json!({"name": shown(&f.name), "bytes": f.bytes, "preview": (i < previews).then(|| super::sample::text_preview(&dir, &f.name, 1500)).flatten().map(|t| shown(&t))})).collect::<Vec<_>>(),
+                "skipped": x.skipped.iter().map(|n| shown(n)).collect::<Vec<_>>(),
+            })
+        });
         out.push(serde_json::json!({
+            "sample": sample,
             "id": r.id, "status": r.status, "mode": r.mode, "image": r.image, "container": r.container,
             "started_at": r.started_at, "finished_at": r.finished_at, "cleanup": r.cleanup,
             "error": r.error.as_deref().map(shown), "published_port": r.published_port, "ready_ms": r.ready_ms,
@@ -1371,7 +1471,12 @@ pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
             Err(e) => problem = Some(crate::tf!("保存された評価を読めません: {}", "Could not read the saved evaluation: {}", e)),
             Ok(ev) => {
                 let plan = plan_evaluation(&ev, &files);
+                let sample = match super::sample::sample_plan(&ev, row.schema_version, &files, &plan) {
+                    Ok(p) => serde_json::json!({"ok": true, "install_index": p.install_index, "input_kind": p.kind.as_str(), "command": sanitize_for_terminal(&crate::trial::run::shell_display(&p.argv)), "reason": null}),
+                    Err(why) => serde_json::json!({"ok": false, "install_index": null, "input_kind": null, "command": null, "reason": why}),
+                };
                 evaluation = serde_json::json!({
+                    "sample": sample,
                     "version": row.version, "created_at": row.created_at, "model": row.model,
                     "cost_usd": row.cost_usd, "duration_ms": row.duration_ms,
                     "kind": kind_label(ev.kind), "summary": ev.summary,
@@ -2346,6 +2451,140 @@ mod tests {
             let text = crate::trial::run::approval_text(&p, "fake", true, &RunLimits::default());
             assert_eq!(text.contains("injection"), warns, "{level}: {text}");
         }
+    }
+
+    /// 見本の実行: 使用例の差し替え・確認の失敗は先へ進む・出力は安全なものだけ写す・記録に残る
+    #[test]
+    fn sample_run_replaces_files_and_collects_only_safe_output() {
+        use super::super::isolation::fake::FakeIsolation;
+        let path = tmp_db_path("sample");
+        let db = TryDb::open(&path).unwrap();
+        cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
+        let item = db.list_all_items().unwrap()[0].id;
+        let readme = "pip install conv\n\nconv report.pdf -o result.md\n";
+        let fr = super::super::github::FetchResult {
+            topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
+            description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
+            files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.into() }],
+            skipped: vec![],
+        };
+        let fid = db.save_fetch(item, &fr).unwrap();
+        let json = serde_json::json!({
+            "summary": "デモ", "kind": "cli",
+            "install": [{"method":"pip","command":"pip install conv","source":"README.md","quote":"pip install conv"}],
+            "usage": [{"command":"conv report.pdf -o result.md","source":"README.md","quote":"conv report.pdf -o result.md","input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
+            "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
+        }).to_string();
+        db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+
+        let iso = FakeIsolation::new();
+        {
+            let mut st = iso.state.lock().unwrap();
+            st.writes = vec![("result.md".into(), "# done".into()), ("run.command".into(), "x".into())];
+            st.script = [FakeIsolation::ok(""), FakeIsolation::exit(1, "no module"), FakeIsolation::ok("usage"), FakeIsolation::ok("")].into();
+        }
+        let asked = std::cell::RefCell::new(String::new());
+        let report = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|t: &str| { *asked.borrow_mut() = t.to_string(); Ok(true) }).unwrap();
+        assert_eq!((report.status.as_str(), report.executed), ("ok", 4), "確認の失敗では止まらない: {:?}", report.error);
+        assert!(asked.borrow().contains("conv /trial/in/sample.pdf -o /trial/out/result.md"), "{}", asked.borrow());
+        assert!(asked.borrow().contains("sample.pdf"));
+        let id = report.run_id.unwrap();
+        assert_eq!(db.get_run(id).unwrap().unwrap().mode, "sample");
+        let rec: super::super::sample::SampleRecord = serde_json::from_str(&db.sample_record(id).unwrap().unwrap()).unwrap();
+        assert_eq!(rec.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["result.md"]);
+        assert_eq!(rec.skipped, ["run.command"]);
+        assert!(!std::path::Path::new(&rec.dir).with_file_name("work").exists(), "作業フォルダは残さない");
+        assert!(render_sample_result(&db, id).unwrap().contains("# done"));
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!(d["evaluation"]["sample"]["ok"], true);
+        assert_eq!(d["runs"][0]["sample"]["files"][0]["preview"], "# done");
+
+        // 番号違いは実行しない
+        assert!(cmd_run_sample(&db, item, &[1], &iso, &RunLimits::default(), &|_| panic!()).is_err());
+        // 端末を開くファイルにも --sample が入る
+        let script = cmd_launch_sample_script(&db, &path, true, item, &[0]).unwrap();
+        assert!(std::fs::read_to_string(&script).unwrap().contains(" --pick 0 --sample\n"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 見本の実行ができる品目（`pip install conv` と `conv report.pdf -o result.md`）
+    fn sample_item(tag: &str) -> (TryDb, i64, PathBuf) {
+        let path = tmp_db_path(tag);
+        let db = TryDb::open(&path).unwrap();
+        cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
+        let item = db.list_all_items().unwrap()[0].id;
+        let readme = "pip install conv\n\nconv report.pdf -o result.md\n";
+        let fr = super::super::github::FetchResult {
+            topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
+            description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
+            files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.into() }],
+            skipped: vec![],
+        };
+        let fid = db.save_fetch(item, &fr).unwrap();
+        let json = serde_json::json!({
+            "summary": "デモ", "kind": "cli",
+            "install": [{"method":"pip","command":"pip install conv","source":"README.md","quote":"pip install conv"}],
+            "usage": [{"command":"conv report.pdf -o result.md","source":"README.md","quote":"conv report.pdf -o result.md","input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
+            "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
+        }).to_string();
+        db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        (db, item, path)
+    }
+
+    fn record_of(db: &TryDb, run: i64) -> super::super::sample::SampleRecord {
+        serde_json::from_str(&db.sample_record(run).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn output_is_not_copied_while_the_container_is_still_there() {
+        use super::super::isolation::fake::FakeIsolation;
+        let (db, item, path) = sample_item("leftover");
+        let iso = FakeIsolation::new();
+        {
+            let mut st = iso.state.lock().unwrap();
+            st.writes = vec![("result.md".into(), "# done".into())];
+            st.leak_on_delete = true;
+        }
+        let limits = RunLimits { cleanup_retry_wait: std::time::Duration::from_millis(1), ..RunLimits::default() };
+        let report = cmd_run_sample(&db, item, &[0], &iso, &limits, &|_| Ok(true)).unwrap();
+        assert_eq!((report.status.as_str(), report.cleanup.as_str()), ("failed", "leftover"));
+        let rec = record_of(&db, report.run_id.unwrap());
+        assert!(rec.files.is_empty() && rec.copy_error.is_some(), "{rec:?}");
+        assert!(std::path::Path::new(&rec.dir).with_file_name("work").join("result.md").exists());
+        assert!(render_sample_result(&db, report.run_id.unwrap()).unwrap().contains("写せませんでした"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_install_is_not_installed_and_a_failed_usage_still_is() {
+        use super::super::isolation::fake::FakeIsolation;
+        let (db, item, path) = sample_item("fail");
+        for (script, mode) in [
+            (vec![FakeIsolation::exit(1, "no")], "direct"),
+            (vec![FakeIsolation::ok(""), FakeIsolation::ok(""), FakeIsolation::ok(""), FakeIsolation::exit(2, "bad")], "sample"),
+        ] {
+            let iso = FakeIsolation::new();
+            iso.state.lock().unwrap().script = script.into();
+            let report = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
+            assert_eq!(report.status, "failed");
+            assert_eq!(db.get_run(report.run_id.unwrap()).unwrap().unwrap().mode, mode);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn detail_reads_file_contents_only_for_the_newest_sample_run_and_a_few_files() {
+        use super::super::isolation::fake::FakeIsolation;
+        let (db, item, path) = sample_item("preview");
+        for _ in 0..2 {
+            let iso = FakeIsolation::new();
+            iso.state.lock().unwrap().writes = (0..PREVIEW_FILES + 2).map(|i| (format!("{}.txt", i), "body".to_string())).collect();
+            cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
+        }
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        let previews = |run: usize| d["runs"][run]["sample"]["files"].as_array().unwrap().iter().filter(|f| f["preview"].is_string()).count();
+        assert_eq!((previews(0), previews(1)), (PREVIEW_FILES, 0));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn tmp_db_path(tag: &str) -> PathBuf {

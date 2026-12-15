@@ -8,7 +8,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
+
+/// 版 7: 見本の実行の結果（写したファイルの一覧と置き場）
+const MIGRATION_V7: &str = "ALTER TABLE runs ADD COLUMN sample_json TEXT;";
 
 /// 版 6: サーバー型で、本人が入れた内容（コンテナのポート・足した引数）。次の入力の候補に使う
 const MIGRATION_V6: &str = "
@@ -341,6 +344,12 @@ impl TryDb {
             tx.execute_batch(&format!("PRAGMA user_version = {};", 6))?;
             tx.commit()?;
         }
+        if self.user_version()? < 7 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(MIGRATION_V7)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {};", 7))?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -647,6 +656,26 @@ impl TryDb {
             params![run_id, seq, serde_json::to_string(argv)?, exit_code, timed_out as i64, duration_ms, stdout_tail, stderr_tail],
         )?;
         Ok(())
+    }
+
+    /// 見本の実行で、インストールが通った
+    pub fn mark_sample(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE runs SET mode = 'sample' WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_sample_record(&self, id: i64, json: &str) -> Result<()> {
+        self.conn.execute("UPDATE runs SET sample_json = ?2 WHERE id = ?1", params![id, json])?;
+        Ok(())
+    }
+
+    pub fn sample_record(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT sample_json FROM runs WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    /// 記録のファイルの場所（メモリ上の記録なら None）
+    pub fn file_path(&self) -> Option<std::path::PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
     }
 
     pub fn finish_run(&self, id: i64, status: &str, error: Option<&str>, size_after_kb: Option<i64>, cleanup: &str) -> Result<()> {
@@ -1076,7 +1105,7 @@ mod tests {
         db.raw()
             .execute_batch(
                 "ALTER TABLE runs DROP COLUMN mode; ALTER TABLE runs DROP COLUMN published_port; ALTER TABLE runs DROP COLUMN ready_ms;
-                 ALTER TABLE runs DROP COLUMN server_log_tail; ALTER TABLE runs DROP COLUMN stop_reason; DROP TABLE translations; ALTER TABLE runs DROP COLUMN serve_container_port; ALTER TABLE runs DROP COLUMN serve_extra_json; PRAGMA user_version = 3;",
+                 ALTER TABLE runs DROP COLUMN server_log_tail; ALTER TABLE runs DROP COLUMN stop_reason; DROP TABLE translations; ALTER TABLE runs DROP COLUMN serve_container_port; ALTER TABLE runs DROP COLUMN serve_extra_json; ALTER TABLE runs DROP COLUMN sample_json; PRAGMA user_version = 3;",
             )
             .unwrap();
         db.migrate().unwrap();

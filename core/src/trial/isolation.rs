@@ -2,7 +2,7 @@
 //!
 //! **渡せるものを、型で絞っている**: コンテナを作るときに渡せるのは、名前・イメージ・CPU・メモリと、
 //! 公開するポート（`Publish`・1 つだけ・ホスト側は `127.0.0.1` 固定。設計: server-trial.md §5）だけ。
-//! 環境変数・マウント・ボリュームは、渡す手段が無い（渡したくなったら、この型を変える＝目に付く変更になる）。
+//! マウントは、見本の実行の 2 フォルダ（`SampleMounts`）だけ。環境変数・ボリュームは、渡す手段が無い（渡したくなったら、この型を変える＝目に付く変更になる）。
 //! 本物の実装（Apple Container）は、まだ無い（§10.6 の 3）。
 
 use anyhow::Result;
@@ -33,6 +33,15 @@ pub struct ContainerSpec {
     pub publish: Option<Publish>,
     /// コンテナ（＝専用の VM）の中で Docker を動かす。VM の中の権限を広げる（Mac のフォルダや Docker は、渡さない）
     pub nested_docker: bool,
+    /// 見本の実行のための、専用の 2 フォルダだけのマウント（本人のファイルは、渡さない）
+    pub sample: Option<SampleMounts>,
+}
+
+/// 渡せるマウントは、この形だけ: 入力（読み取り専用）と、出力の作業フォルダ
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleMounts {
+    pub input: std::path::PathBuf,
+    pub work: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +136,10 @@ pub mod fake {
         pub published: Vec<Option<Publish>>,
         /// 作るときに渡された、中で Docker を動かす指定
         pub nested: Vec<bool>,
+        /// 作るときに渡されたマウント
+        pub mounts: Vec<Option<SampleMounts>>,
+        /// 見本の実行で、コンテナが書いたことにするファイル（名前, 中身）
+        pub writes: Vec<(String, String)>,
         /// exec の結果（先頭から使う。空なら、成功を返す）
         pub script: VecDeque<Result<ExecOutcome, String>>,
         pub containers: Vec<String>,
@@ -182,6 +195,12 @@ pub mod fake {
             }
             st.published.push(spec.publish);
             st.nested.push(spec.nested_docker);
+            st.mounts.push(spec.sample.clone());
+            if let Some(m) = &spec.sample {
+                for (name, body) in &st.writes {
+                    std::fs::write(m.work.join(name), body)?;
+                }
+            }
             st.containers.push(spec.name.clone());
             Ok(())
         }

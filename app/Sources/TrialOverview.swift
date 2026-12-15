@@ -19,9 +19,9 @@ enum TrialOverview {
         case untried
     }
 
-    /// 入る: 成功した実行、または、応答したサーバーがある。無ければ、最新の終わった実行が失敗なら ×
+    /// 入る: 成功した実行、応答したサーバー、または、インストールが通った見本の実行がある。無ければ、最新の終わった実行が失敗なら ×
     static func installs<R: RunOutcome>(_ runs: [R]) -> Check {
-        if let r = runs.first(where: { $0.status == "ok" || served($0) }) { return .yes(runId: r.id) }
+        if let r = runs.first(where: { $0.status == "ok" || $0.mode == "sample" || served($0) }) { return .yes(runId: r.id) }
         if let r = runs.first(where: { $0.status == "failed" }) { return .failed(runId: r.id) }
         return .untried
     }

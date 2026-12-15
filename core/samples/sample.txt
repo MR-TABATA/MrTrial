@@ -1,0 +1,6 @@
+MrTrial sample document
+見本の文書です。
+Invoice No. 1024
+apple  3  360 JPY
+banana 5  250 JPY
+total     610 JPY

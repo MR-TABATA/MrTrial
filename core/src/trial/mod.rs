@@ -10,6 +10,7 @@ pub mod isolation;
 pub mod plan;
 pub mod run;
 pub mod runner;
+pub mod sample;
 pub mod translate;
 pub mod url;
 

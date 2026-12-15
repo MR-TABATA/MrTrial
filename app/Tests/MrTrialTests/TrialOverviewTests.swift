@@ -3,7 +3,7 @@ import XCTest
 
 final class TrialOverviewTests: XCTestCase {
     private func run(_ id: Int, mode: String = "direct", status: String = "ok", ready: Int? = nil) -> TrialDetail.Run {
-        TrialDetail.Run(id: id, status: status, mode: mode, image: "i", container: "c", started_at: nil, finished_at: nil,
+        TrialDetail.Run(sample: nil, id: id, status: status, mode: mode, image: "i", container: "c", started_at: nil, finished_at: nil,
                         cleanup: "deleted", error: nil, published_port: nil, ready_ms: ready, stop_reason: nil,
                         server_log_tail: nil, commands: [])
     }

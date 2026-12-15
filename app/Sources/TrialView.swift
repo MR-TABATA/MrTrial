@@ -473,6 +473,7 @@ struct TrialDetailPane: View {
                     Image(systemName: open ? "chevron.down" : "chevron.right").font(.ui(10)).frame(width: 12)
                     Text(tr("実行 \(r.id)", "Run \(r.id)")).font(.ui(12, weight: .semibold))
                     chip(TrialRules.statusLabel(r.status), color: bad ? TrialTheme.danger : (r.status == "ok" ? TrialTheme.success : .secondary))
+                    if r.sample != nil { chip(tr("見本", "Sample"), color: .secondary) }
                     if r.mode == "serve" { chip(tr("サーバー", "Server"), color: .secondary) }
                     Text(TrialRules.localTime(r.started_at)).font(.ui(11)).foregroundColor(.secondary)
                     Text(TrialRules.cleanupLabel(r.cleanup)).font(.ui(11))
@@ -512,6 +513,7 @@ struct TrialDetailPane: View {
                     if !c.stdout_tail.isEmpty { outputBox(c.stdout_tail) }
                 }
             }
+            if let s = r.sample { sampleResult(s) }
             if r.mode == "serve" {
                 let bits = TrialRules.serveSummary(r)
                 if !bits.isEmpty { Text(bits).font(.ui(11.5)) }
@@ -535,6 +537,86 @@ struct TrialDetailPane: View {
                             Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コピー", "Copy"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
                         }
                         .buttonStyle(TrialButtonStyle(tone: .quiet))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 見本の実行で、できたもの。合否は付けない（できたかは、本人が見て判断する）
+    private func sampleResult(_ s: TrialDetail.Run.Sample) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(tr("できたファイル（\(s.files.count) 件）", "Files produced (\(s.files.count))")).font(.ui(11.5, weight: .semibold))
+                Button(action: { vm.openResults(s) }) { Label(tr("結果のフォルダを開く", "Open results folder"), systemImage: "folder") }
+                    .buttonStyle(TrialButtonStyle(tone: .secondary))
+            }
+            if let e = s.copy_error {
+                Text(tr("出力を写せませんでした（できたかどうかは、分かりません）: \(e)", "Could not copy the output (whether anything was produced is unknown): \(e)")).font(.ui(11)).foregroundColor(TrialTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if s.files.isEmpty {
+                Text(tr("ファイルはできていません。上のコマンドの出力を確かめてください。", "No files were produced. Check the command output above.")).font(.ui(11)).foregroundColor(.secondary)
+            }
+            ForEach(s.files, id: \.name) { f in
+                Text("\(f.name)（\(f.bytes) bytes）").font(.ui(11, design: .monospaced)).textSelection(.enabled)
+                if let p = f.preview, !p.isEmpty { outputBox(p) }
+            }
+            if !s.skipped.isEmpty {
+                Text(tr("安全のため写さなかったもの: \(s.skipped.joined(separator: ", "))", "Not copied for safety: \(s.skipped.joined(separator: ", "))"))
+                    .font(.ui(11)).foregroundColor(TrialTheme.warning)
+            }
+        }
+    }
+
+    /// 見本データで動かす（概要の、入れ方の下）
+    private func sampleRow(_ item: TrialListItem, _ s: TrialDetail.Evaluation.Sample, latest: TrialDetail.Run?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tr("見本データで動かす", "Try with a sample file")).font(.ui(12, weight: .semibold))
+            if s.ok, let index = s.install_index, let command = s.command {
+                Text(tr("インストールのあと、コンテナの中で実行するコマンド", "Command run in the container after installing")).font(.ui(11)).foregroundColor(.secondary)
+                Text(command).font(.ui(12, design: .monospaced)).textSelection(.enabled)
+                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
+                Button(action: { vm.runSampleInTerminal(item, index: index) }) {
+                    Label(tr("コンテナで見本を処理…", "Process a sample in container…"), systemImage: "doc.badge.gearshape")
+                }
+                .buttonStyle(TrialButtonStyle(tone: .primary))
+                .disabled(vm.isBusy)
+                Text(tr("渡すのは見本のファイルだけです。できたかどうかは、結果を見て判断してください。", "Only the sample file is passed in. Judge from the results whether it did the job."))
+                    .font(.ui(11)).foregroundColor(.secondary)
+            } else {
+                Text(tr("試せない: \(s.reason ?? "")", "Can't try: \(s.reason ?? "")")).font(.ui(11.5)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let r = latest { latestSample(r) }
+        }
+    }
+
+    /// 直近の見本の実行: いつ・どう終わったか・できたファイル
+    private func latestSample(_ r: TrialDetail.Run) -> some View {
+        let ok = r.status == "ok"
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(tr("前回の実行（\(TrialRules.localTime(r.started_at))）: \(TrialRules.statusLabel(r.status))", "Last run (\(TrialRules.localTime(r.started_at))): \(TrialRules.statusLabel(r.status))"))
+                .font(.ui(11.5, weight: .medium)).foregroundColor(ok ? TrialTheme.success : (TrialRules.isLive(r) ? .secondary : TrialTheme.danger))
+            if let s = r.sample {
+                if let e = s.copy_error {
+                    Text(tr("出力を写せませんでした: \(e)", "Could not copy the output: \(e)")).font(.ui(11)).foregroundColor(TrialTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if s.files.isEmpty {
+                    Text(tr("ファイルはできていません。", "No files were produced.")).font(.ui(11)).foregroundColor(.secondary)
+                } else {
+                    if !ok {
+                        Text(tr("途中で失敗したので、作りかけのファイルかもしれません。", "The run failed, so these files may be incomplete.")).font(.ui(11)).foregroundColor(TrialTheme.warning)
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(s.files.prefix(3), id: \.name) { f in
+                            Button(action: { vm.openResultFile(s, name: f.name) }) { Label(tr("\(f.name) を開く", "Open \(f.name)"), systemImage: "doc.text") }
+                                .buttonStyle(TrialButtonStyle(tone: .secondary))
+                        }
+                        if s.files.count > 3 {
+                            Button(action: { vm.openResults(s) }) { Label(tr("全 \(s.files.count) 件のフォルダを開く", "Open the folder (\(s.files.count) files)"), systemImage: "folder") }
+                                .buttonStyle(TrialButtonStyle(tone: .quiet))
+                        }
                     }
                 }
             }
@@ -720,6 +802,10 @@ struct TrialDetailPane: View {
                     .font(.ui(11.5)).foregroundColor(.secondary)
                 Label(tr("コンテナの中から、外へは通信できます", "The container can reach the network"), systemImage: "network")
                     .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning)
+            }
+            if let s = ev.sample, primary != nil {
+                Divider()
+                sampleRow(item, s, latest: TrialRules.latestSampleRun(d.runList))
             }
             if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
             if !rest.isEmpty {

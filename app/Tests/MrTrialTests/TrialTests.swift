@@ -43,6 +43,40 @@ final class TrialRulesTests: XCTestCase {
         XCTAssertFalse(TrialRules.showServeButton(runnableInSandbox: false, command: "npx x"))
     }
 
+    func testOnlyResultFoldersMadeByTheCoreAreOpened() {
+        XCTAssertEqual(TrialRules.resultsFolder("/Users/x/.mrtrial/sample-runs/3/results")?.path, "/Users/x/.mrtrial/sample-runs/3/results")
+        for bad in ["/Applications/Calculator.app", "/x/sample-runs/3/work", "/x/sample-runs/abc/results", "/x/sample-runs/3/results/..", "sample-runs/3/results", "/x/sample-runs/../results"] {
+            XCTAssertNil(TrialRules.resultsFolder(bad), bad)
+        }
+    }
+
+    func testSampleRunThatInstalledCountsAsInstalledEvenWhenTheUsageFailed() throws {
+        let marks = try JSONDecoder().decode([TrialListItem.RunMark].self, from: Data(#"[{"id":1,"status":"failed","mode":"sample","ready_ms":null}]"#.utf8))
+        XCTAssertEqual(TrialOverview.installs(marks), .yes(runId: 1))
+        XCTAssertEqual(TrialOverview.works(marks), .untried, "見本の実行は、動くの合否にしない")
+    }
+
+    func testOverviewShowsOnlyTheNewestSampleRunEvenWhenItFailed() {
+        func run(_ id: Int, mode: String, status: String, files: Int?) -> TrialDetail.Run {
+            let sample = files.map { TrialDetail.Run.Sample(input_kind: "pdf", dir: "/d", files: Array(repeating: .init(name: "a.md", bytes: 1, preview: nil), count: $0), skipped: []) }
+            return TrialDetail.Run(sample: sample, id: id, status: status, mode: mode, image: "i", container: "c", started_at: nil, finished_at: nil,
+                                   cleanup: "deleted", error: nil, published_port: nil, ready_ms: nil, stop_reason: nil, server_log_tail: nil, commands: [])
+        }
+        let ok = run(1, mode: "sample", status: "ok", files: 1)
+        XCTAssertEqual(TrialRules.latestSampleRun([run(2, mode: "sample", status: "failed", files: 0), ok])?.id, 2, "前の成功を、今回の結果に見せない")
+        XCTAssertEqual(TrialRules.latestSampleRun([run(3, mode: "direct", status: "failed", files: 0), ok])?.id, 3, "インストールで失敗した見本の実行")
+        XCTAssertEqual(TrialRules.latestSampleRun([run(4, mode: "direct", status: "ok", files: nil), ok])?.id, 1, "見本でない実行は飛ばす")
+    }
+
+    func testOnlyResultFilesOfKnownKindsAreOpened() {
+        let dir = "/x/sample-runs/3/results"
+        XCTAssertEqual(TrialRules.resultFile(dir, name: "document.md")?.path, dir + "/document.md")
+        for bad in ["run.command", "a.app", "../a.md", ".a.md", "noext"] {
+            XCTAssertNil(TrialRules.resultFile(dir, name: bad), bad)
+        }
+        XCTAssertNil(TrialRules.resultFile("/x/elsewhere", name: "a.md"))
+    }
+
     func testLaunchScriptPathAcceptsOnlyTheExpectedShape() {
         let good = "/Users/x/.mrtrial/launch/mrtrial-run-1-123.command"
         let yes: (String) -> Bool = { _ in true }

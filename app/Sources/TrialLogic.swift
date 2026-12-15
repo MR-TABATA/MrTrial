@@ -52,6 +52,29 @@ enum TrialRules {
         runnableInSandbox && !installsOnly(command)
     }
 
+    /// 開いてよい結果フォルダか（core が作る `…/sample-runs/<番号>/results` だけ）
+    static func resultsFolder(_ dir: String) -> URL? {
+        let url = URL(fileURLWithPath: dir).standardizedFileURL
+        let parts = url.pathComponents
+        guard dir.hasPrefix("/"), url.path == dir, parts.count >= 4, parts.last == "results",
+              Int(parts[parts.count - 2]) != nil, parts[parts.count - 3] == "sample-runs" else { return nil }
+        return url
+    }
+
+    /// 概要に出すのは、いちばん新しい見本の実行だけ（実行の記録は、新しい順）。
+    /// 前の実行の結果を、今回の結果に見せない
+    static func latestSampleRun(_ runs: [TrialDetail.Run]) -> TrialDetail.Run? {
+        runs.first { $0.sample != nil || $0.mode == "sample" }
+    }
+
+    /// 開いてよい結果ファイルか: 結果フォルダの直下で、core が写す種類だけ
+    static func resultFile(_ dir: String, name: String) -> URL? {
+        let allowed = ["txt", "md", "json", "csv", "png", "jpg", "jpeg", "gif", "pdf"]
+        guard let folder = resultsFolder(dir), !name.contains("/"), !name.hasPrefix("."),
+              allowed.contains((name as NSString).pathExtension.lowercased()) else { return nil }
+        return folder.appendingPathComponent(name)
+    }
+
     /// 左の一覧の幅。覚えた幅（0 は、まだ動かしていない）を、窓に収まる範囲にする（詳細の幅を残す）
     static func listWidth(stored: CGFloat, initial: CGFloat, total: CGFloat) -> CGFloat {
         let upper = max(220, min(600, total - 460))
