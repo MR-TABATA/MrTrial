@@ -2453,7 +2453,7 @@ mod tests {
 
     #[test]
     fn the_detail_json_carries_the_sandbox_image_the_window_depends_on() {
-        // 窓は「端末で承認して実行」を、この値だけで出す。欠けると、ボタンが全部消える
+        // 窓は「コンテナで実行…」を、この値だけで出す。欠けると、ボタンが全部消える
         let (db, _sid, item, _) = seeded();
         let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         let plan = d["evaluation"]["plan"].as_array().unwrap();

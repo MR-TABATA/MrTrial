@@ -25,7 +25,7 @@ final class TrialViewModel: ObservableObject {
     @Published var coreProblem: String?   // core が使えないとき
     @Published var evalSheet: EvalSheet?
     @Published var copiedKey: String?
-    /// 「サーバーとして試す…」の入力欄（開いている入れ方の行）
+    /// 「コンテナでサーバー起動…」の入力欄（開いている入れ方の行）
     struct ServeDraft: Equatable {
         var itemId: Int
         var index: Int

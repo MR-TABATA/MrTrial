@@ -29,7 +29,7 @@ enum ServeParse: Equatable {
 
 /// 画面が守るべき判断を、画面から切り離したもの（試験できるように）
 enum TrialRules {
-    /// 「端末で承認して実行」のボタンを出すか。隔離で実行でき、かつ、評価に injection の疑いが**無い**ときだけ。
+    /// 「コンテナで実行…」のボタンを出すか。隔離で実行でき、かつ、評価に injection の疑いが**無い**ときだけ。
     /// （疑いがあると、評価が歪められている可能性があるので、窓からは実行させない。未知の値も、出さない側に倒す）
     static func showRunButton(runnableInSandbox: Bool, injectionLevel: String) -> Bool {
         runnableInSandbox && injectionLevel == "none"

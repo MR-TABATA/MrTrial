@@ -297,8 +297,8 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
     // サーバーは戻ってこないので、黙って上限まで待つことになる。読み落とさないよう、問いの直前に出す
     if p.serve.is_none() {
         s.push_str(crate::tr!(
-            "  ※ サーバーを起動するコマンドは、戻ってきません。そのときは Ctrl-C で中断して、窓の「サーバーとして試す…」を使ってください\n",
-            "  * A command that starts a server does not return. If so, press Ctrl-C and use \"Try as a server…\" in the window\n"
+            "  ※ サーバーを起動するコマンドは、戻ってきません。そのときは Ctrl-C で中断して、窓の「コンテナでサーバー起動…」を使ってください\n",
+            "  * A command that starts a server does not return. If so, press Ctrl-C and use \"Start server in container…\" in the window\n"
         ));
     }
     s.push_str(crate::tr!("実行しますか [y/N]: ", "Run it? [y/N]: "));

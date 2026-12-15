@@ -373,7 +373,7 @@ struct TrialDetailPane: View {
     @ViewBuilder
     private func runsTab(_ d: TrialDetail) -> some View {
         if d.runList.isEmpty {
-            note(tr("まだ実行していません。「概要」の入れ方の候補から、「端末で承認して実行」か「サーバーとして試す…」を押します。", "Not run yet. In Overview, press \"Approve and run in Terminal\" or \"Try as a server…\"."))
+            note(tr("まだ実行していません。「概要」の入れ方の候補から、「コンテナで実行…」か「コンテナでサーバー起動…」を押します。", "Not run yet. In Overview, press \"Run in container…\" or \"Start server in container…\"."))
         } else {
             runsSection(d.runList)
         }
@@ -389,7 +389,7 @@ struct TrialDetailPane: View {
         if case .ok(let s) = parsed { spec = s }
         let extra = spec?.args ?? d.argsText.trimmingCharacters(in: .whitespaces)
         return VStack(alignment: .leading, spacing: 8) {
-            Text(tr("サーバーとして試す", "Try as a server")).font(.ui(12, weight: .semibold))
+            Text(tr("コンテナでサーバー起動", "Start server in container")).font(.ui(12, weight: .semibold))
             HStack(spacing: 8) {
                 Text(tr("コンテナのポート", "Container port")).font(.ui(11.5)).frame(width: TrialTheme.scaled(110), alignment: .leading)
                 TextField(tr("例: 8000", "e.g. 8000"), text: portBinding).textFieldStyle(.roundedBorder).frame(width: TrialTheme.scaled(110))
@@ -410,19 +410,20 @@ struct TrialDetailPane: View {
             }
             HStack(spacing: 8) {
                 Button(action: { vm.runServeInTerminal(item, index: e.index) }) {
-                    Label(tr("サーバーを起動（端末で承認）", "Start server (approve in Terminal)"), systemImage: "terminal")
+                    Label(tr("コンテナで起動（承認は端末）", "Start in container (approve in Terminal)"), systemImage: "terminal")
                 }
                 .buttonStyle(TrialButtonStyle(tone: .primary))
                 .disabled(spec == nil || vm.isBusy)
                 if let s = spec {
                     let key = "serve-\(item.item_id)-\(e.index)"
                     Button(action: { vm.copy(vm.approvalCommand(item: item, index: e.index, serve: s), key: key) }) {
-                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コマンドをコピー", "Copy command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
+                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コンテナ実行用のコマンドをコピー", "Copy container run command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(TrialButtonStyle(tone: .quiet))
                 }
                 Button(tr("やめる", "Cancel")) { vm.cancelServeForm() }.buttonStyle(TrialButtonStyle(tone: .quiet))
             }
+            if let s = spec { copyPreview(vm.approvalCommand(item: item, index: e.index, serve: s)) }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
@@ -554,6 +555,8 @@ struct TrialDetailPane: View {
         let key = "\(item.item_id)-\(e.index)"
         let runButton = TrialRules.showRunButton(runnableInSandbox: e.runnableInSandbox, injectionLevel: injectionLevel)
         return VStack(alignment: .leading, spacing: 8) {
+            Text(e.runnableInSandbox ? tr("コンテナの中で実行するコマンド", "Command to run inside the container") : tr("README などに書かれたコマンド", "Command from the README or other files"))
+                .font(.ui(11)).foregroundColor(.secondary)
             Text(e.command)
                 .font(.ui(12, design: .monospaced)).textSelection(.enabled)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -565,8 +568,9 @@ struct TrialDetailPane: View {
                     .font(.ui(11.5)).foregroundColor(color(e.status))
             }
             if e.runnableInSandbox && injectionLevel != "none" {
-                Text(tr("injection の疑いがあるため、窓からは実行できません。評価が歪められている可能性があります。コマンドを自分の目で確かめて、端末で実行してください", "Injection is suspected, so it can't be run from here. The evaluation may be distorted. Check the command yourself and run it in a terminal"))
+                Text(tr("injection の疑いがあるため、実行ボタンは出していません。評価が歪められている可能性があります。コマンドを自分の目で確かめてから、下の「コンテナ実行用のコマンド」を端末に貼ってください。上の枠のコマンドを端末に直接打つと、この Mac に入ります。", "Injection is suspected, so there is no run button. The evaluation may be distorted. Check the command yourself, then paste the container run command below into a terminal. Typing the boxed command directly into a terminal installs it on this Mac."))
                     .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if e.canRun && !e.runnableInSandbox {
                 Text(tr("この入れ方は、窓から実行できません（隔離のイメージが無い言語です）", "This can't be run from here (no sandbox image for this language)"))
@@ -577,28 +581,40 @@ struct TrialDetailPane: View {
                     // 入力欄を開いている間は、同じような実行ボタンを 2 つ並べない
                     if runButton && !(vm.serveDraft?.itemId == item.item_id && vm.serveDraft?.index == e.index) {
                         Button(action: { vm.runInTerminal(item, index: e.index) }) {
-                            Label(tr("端末で承認して実行", "Approve and run in Terminal"), systemImage: "terminal")
+                            Label(tr("コンテナで実行…", "Run in container…"), systemImage: "terminal")
                         }
                         .buttonStyle(TrialButtonStyle(tone: .primary))
                         .disabled(vm.isBusy)
                         .help(tr("端末を開きます。承認は、その端末で行います（y と答えたときだけ、隔離の中で実行します）", "Opens a Terminal where you approve it (runs in the sandbox only if you answer y)"))
                         Button(action: { vm.openServeForm(item, index: e.index) }) {
-                            Label(tr("サーバーとして試す…", "Try as a server…"), systemImage: "network")
+                            Label(tr("コンテナでサーバー起動…", "Start server in container…"), systemImage: "network")
                         }
                         .buttonStyle(TrialButtonStyle(tone: .secondary))
                         .disabled(vm.isBusy)
                         .help(tr("このコマンドを、サーバーとして起動します（この Mac の 127.0.0.1 だけに公開）。ポートを入れて、端末で承認します", "Start this command as a server (published only on this Mac's 127.0.0.1). Enter the port and approve in Terminal"))
                     }
                     Button(action: { vm.copy(vm.approvalCommand(item: item, index: e.index), key: key) }) {
-                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コマンドをコピー", "Copy command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
+                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コンテナ実行用のコマンドをコピー", "Copy container run command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(TrialButtonStyle(tone: .quiet))
                 }
+                if runButton {
+                    Text(tr("ボタンを押すと端末が開きます。y と答えると、使い捨てのコンテナで実行します。", "The button opens a Terminal. It runs in a disposable container only if you answer y."))
+                        .font(.ui(11)).foregroundColor(.secondary)
+                }
+                copyPreview(vm.approvalCommand(item: item, index: e.index))
             }
             if let d = vm.serveDraft, d.itemId == item.item_id, d.index == e.index, runButton {
                 serveForm(item, e, d)
             }
         }
+    }
+
+    /// コピーのボタンで入る文字列を、そのまま見せる
+    private func copyPreview(_ command: String) -> some View {
+        Text(tr("コピーされる内容: ", "Copies: ") + command)
+            .font(.ui(10.5, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func injectionBanner(_ ev: TrialDetail.Evaluation) -> some View {
@@ -692,8 +708,8 @@ struct TrialDetailPane: View {
         let rest = ev.plan.filter { $0.index != primary?.index }
         return card(tr("コンテナで使えるか", "Works in a container?")) {
             verdict(tr("入る", "Installs"), TrialOverview.installs(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("まだ試していません", "Not tried yet"))
-            // 実行できる入れ方が無ければ、「サーバーとして試す…」のボタンも出ないので、案内しない
-            verdict(tr("動く", "Runs"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("まだ確かめていません（サーバーは「サーバーとして試す…」で確かめられます）", "Not verified yet (servers can be checked with \"Try as a server…\")"))
+            // 実行できる入れ方が無ければ、「コンテナでサーバー起動…」のボタンも出ないので、案内しない
+            verdict(tr("動く", "Runs"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("まだ確かめていません（サーバーは「コンテナでサーバー起動…」で確かめられます）", "Not verified yet (servers can be checked with \"Start server in container…\")"))
             if let e = primary {
                 Divider()
                 planRow(item, e, injectionLevel: ev.injection.level)
