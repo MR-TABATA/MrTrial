@@ -6,8 +6,6 @@
 
 MrTrial は、小さな macOS アプリ（と CLI）です。リポジトリの README や設定ファイルを読み、「何ができるか」「怪しくないか」を Claude に評価させ、入れ方のコマンドを、自分の Mac ではなく [Apple Container](https://github.com/apple/container) の中で試せます。
 
-> **実験段階です。**
-
 窓・CLI のメッセージ・AI の評価は、Mac の言語が日本語なら日本語、ほかは英語です（`MRTRIAL_LANG=ja|en` で切り替え）。
 
 ## できること
@@ -26,7 +24,7 @@ README を窓で読んで、Mac の言語に翻訳することもできます。
 - [Claude Code](https://claude.com/claude-code) の CLI（`claude`）と、Anthropic の API キー
 - ビルドには、Rust と、Xcode の Swift
 
-確かめたのは、1 台だけです: macOS 27.2、Apple Container 1.4.1、Claude Code 2.1.346、Swift 6.4.2。
+確認した版: macOS 27.2、Apple Container 1.4.1、Claude Code 2.1.346、Swift 6.4.2。
 
 ## ダウンロード
 

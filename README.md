@@ -6,8 +6,6 @@
 
 MrTrial is a small macOS app (with a CLI) that reads a repository's README and setup files, asks Claude what it does and what looks risky, and lets you run its install command inside [Apple Container](https://github.com/apple/container) instead of on your Mac.
 
-> **Experimental.**
-
 The window, the CLI messages and the AI evaluation are in Japanese when your Mac is set to Japanese, and in English otherwise (`MRTRIAL_LANG=ja|en` overrides).
 
 ## What it does
@@ -26,7 +24,7 @@ It can also show the README in the window and translate it into your Mac's langu
 - [Claude Code](https://claude.com/claude-code) CLI (`claude`) and an Anthropic API key
 - To build: Rust, and Swift from Xcode
 
-Tested on one machine only: macOS 27.2, Apple Container 1.4.1, Claude Code 2.1.346, Swift 6.4.2.
+Tested with macOS 27.2, Apple Container 1.4.1, Claude Code 2.1.346, Swift 6.4.2.
 
 ## Download
 
