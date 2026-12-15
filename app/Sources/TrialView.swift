@@ -828,7 +828,7 @@ struct TrialDetailPane: View {
         }
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: mark).font(.ui(14)).foregroundColor(color)
-            Text(title).font(.ui(14, weight: .semibold)).frame(width: TrialTheme.scaled(36), alignment: .leading)
+            Text(title).font(.ui(14, weight: .semibold)).frame(width: TrialTheme.scaled(AppText.english ? 60 : 36), alignment: .leading)
             Text(text).font(.ui(12)).foregroundColor(check == .untried ? .secondary : .primary)
             if check != .untried { link(tr("記録", "Record")) { vm.detailTab = .runs } }
         }
