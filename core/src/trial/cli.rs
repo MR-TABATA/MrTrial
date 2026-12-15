@@ -2331,6 +2331,23 @@ mod tests {
         }).unwrap();
     }
 
+    /// 窓は疑いがあっても実行ボタンを出すので、端末の承認の画面に警告が出ることを守る
+    #[test]
+    fn approval_screen_warns_when_the_evaluation_suspects_injection() {
+        for (level, warns) in [("none", false), ("low", true), ("high", true)] {
+            let (db, _, item, fid) = seeded_without_evaluation();
+            let json = serde_json::json!({
+                "summary": "デモ", "kind": "library",
+                "install": [{"method":"pip","command":"pip install tinyslug","source":"README.md","quote":"pip install tinyslug"}],
+                "requires": {}, "risks": [], "injection": {"level": level, "findings": []}, "unknowns": []
+            }).to_string();
+            seed_eval(&db, item, fid, Some(&json), true, None);
+            let p = prepare_for_item(&db, item, &[0]).unwrap();
+            let text = crate::trial::run::approval_text(&p, "fake", true, &RunLimits::default());
+            assert_eq!(text.contains("injection"), warns, "{level}: {text}");
+        }
+    }
+
     fn tmp_db_path(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mrtrial_cli_test_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

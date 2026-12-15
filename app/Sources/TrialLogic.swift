@@ -29,10 +29,27 @@ enum ServeParse: Equatable {
 
 /// 画面が守るべき判断を、画面から切り離したもの（試験できるように）
 enum TrialRules {
-    /// 「コンテナで実行…」のボタンを出すか。隔離で実行でき、かつ、評価に injection の疑いが**無い**ときだけ。
-    /// （疑いがあると、評価が歪められている可能性があるので、窓からは実行させない。未知の値も、出さない側に倒す）
-    static func showRunButton(runnableInSandbox: Bool, injectionLevel: String) -> Bool {
-        runnableInSandbox && injectionLevel == "none"
+    /// 「コンテナで実行…」のボタンを出すか。隔離で実行できれば出す。
+    /// injection の疑いがあっても出す（怪しいものを試すためのコンテナ）。警告は、窓と、端末の承認の画面に出る
+    static func showRunButton(runnableInSandbox: Bool) -> Bool {
+        runnableInSandbox
+    }
+
+    /// 入れるだけで終わるコマンドか（サーバーとして起動しても、返事は来ない）。知らない形は false（ボタンを隠さない）
+    static func installsOnly(_ command: String) -> Bool {
+        let w = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let prefixes = ["pip install", "pip3 install", "uv pip install", "python -m pip install", "python3 -m pip install",
+                        "uv tool install", "uv add", "npm install", "npm i", "npm ci", "pnpm install", "pnpm i", "pnpm add",
+                        "yarn add", "yarn global add", "cargo install", "go install", "gem install", "docker pull", "docker build"]
+        return prefixes.contains { p in
+            let q = p.split(separator: " ").map(String.init)
+            return w.count >= q.count && Array(w.prefix(q.count)) == q
+        }
+    }
+
+    /// 「コンテナでサーバー起動…」のボタンを出すか。隔離で実行でき、かつ、入れるだけのコマンドではないとき
+    static func showServeButton(runnableInSandbox: Bool, command: String) -> Bool {
+        runnableInSandbox && !installsOnly(command)
     }
 
     /// 左の一覧の幅。覚えた幅（0 は、まだ動かしていない）を、窓に収まる範囲にする（詳細の幅を残す）

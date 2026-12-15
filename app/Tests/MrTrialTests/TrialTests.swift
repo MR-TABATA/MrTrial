@@ -28,12 +28,19 @@ final class FakeCore: CoreRunning {
 }
 
 final class TrialRulesTests: XCTestCase {
-    func testRunButtonShowsOnlyWhenRunnableAndNoInjection() {
-        XCTAssertTrue(TrialRules.showRunButton(runnableInSandbox: true, injectionLevel: "none"))
-        XCTAssertFalse(TrialRules.showRunButton(runnableInSandbox: true, injectionLevel: "low"))
-        XCTAssertFalse(TrialRules.showRunButton(runnableInSandbox: true, injectionLevel: "high"))
-        XCTAssertFalse(TrialRules.showRunButton(runnableInSandbox: true, injectionLevel: "未知の値"), "知らない値は、出さない側に倒す")
-        XCTAssertFalse(TrialRules.showRunButton(runnableInSandbox: false, injectionLevel: "none"))
+    func testRunButtonShowsOnlyWhenRunnableInSandbox() {
+        XCTAssertTrue(TrialRules.showRunButton(runnableInSandbox: true))
+        XCTAssertFalse(TrialRules.showRunButton(runnableInSandbox: false))
+    }
+
+    func testServeButtonIsHiddenForInstallOnlyCommands() {
+        for c in ["pip install x", "uv pip install -U \"mineru>=4.0,<5\"", "npm install -g x", "npm install", "cargo install x", "docker build ."] {
+            XCTAssertFalse(TrialRules.showServeButton(runnableInSandbox: true, command: c), c)
+        }
+        for c in ["uvx x serve", "npx x", "docker run -p 80:80 x", "docker compose up", "npm start", "pip-tool serve"] {
+            XCTAssertTrue(TrialRules.showServeButton(runnableInSandbox: true, command: c), c)
+        }
+        XCTAssertFalse(TrialRules.showServeButton(runnableInSandbox: false, command: "npx x"))
     }
 
     func testLaunchScriptPathAcceptsOnlyTheExpectedShape() {
