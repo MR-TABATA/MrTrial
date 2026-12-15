@@ -49,5 +49,9 @@ final class PreviewTests: XCTestCase {
         XCTAssertEqual(core.calls.count, 3, "失敗は、覚えない")
         core.pending[2].completion(true, #"{"repo":"o/b","text":null}"#)
         XCTAssertEqual(vm.preview?.state, .loaded(nil))
+        vm.preview = nil
+        vm.showPreview(hit("o/b"))
+        XCTAssertEqual(core.calls.count, 3, "README が無いことも覚えて、取り直さない")
+        XCTAssertEqual(vm.preview?.state, .loaded(nil))
     }
 }

@@ -25,6 +25,13 @@ final class ReadmeThumbnailTests: XCTestCase {
         XCTAssertEqual(full.0, 4000, "拡大は、元の大きさ")
     }
 
+    func testHighResolutionImageIsShownAtItsPointWidth() throws {
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: try png(200, 100)))
+        rep.size = NSSize(width: 100, height: 50)   // 144dpi
+        let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        XCTAssertEqual(try XCTUnwrap(ReadmeThumbnail.make(data)).width, 100, accuracy: 1)
+    }
+
     func testSmallImagesAndSVGStillShowAndBrokenDataDoesNot() throws {
         XCTAssertEqual(try XCTUnwrap(ReadmeThumbnail.make(try png(90, 20))).width, 90, accuracy: 1)
         let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect width="80" height="20"/></svg>"#.utf8)
