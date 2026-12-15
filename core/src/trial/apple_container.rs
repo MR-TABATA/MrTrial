@@ -2,7 +2,7 @@
 //!
 //! **この実装は、コマンドの組み立てと出力の読み取りを、偽の `container` で確かめただけ。本物のコンテナでは、まだ動かしていない。**
 //! `--help` で実在を確かめたもの: create（--name・--label・--cpus・--memory）・start・exec・stop（-t）・delete（--force）・list（--all・--quiet）。
-//! 実機で未確認のもの: `image inspect` の使い方・`exec` が内側の終了コードを返すか・`sleep infinity` が使えるか・`exec` の引数の解釈（下の `AMBIGUOUS`）。
+//! 実機で未確認のもの: `image inspect` の使い方・`exec` が内側の終了コードを返すか・`sleep infinity` が使えるか。
 //!
 //! 守っていること:
 //! - 自分の名前（`mrtrial-<数字>`）のコンテナしか、止めない・消さない（`stop_and_delete` は、他の名前を拒否する）
@@ -24,26 +24,16 @@ use std::time::{Duration, Instant};
 /// 1 回の実行で、メモリに持つ出力の上限（末尾だけ）。出力が大きくても、止まらず、溜め込まない
 const KEEP_BYTES: usize = 1_048_576;
 
-/// `container exec` 自身のオプションと、見分けが付かない引数。
-/// 内側のコマンドの引数が、`container` に食われるか（例: `pip install -e .` の `-e` が `--env`）を、まだ確かめていないので、
-/// 確かめるまでは、実行しない（安全側）。
 /// コマンドを実行する作業ディレクトリ。**必ず指定する**: イメージに `WORKDIR` が無い（node など）と `/` になり、
 /// `npm install <名前>` が `Tracker "idealTree" already exists` で失敗する（2026-12-12 実機で再現。`/tmp` なら、
 /// `npm install`・`npx`・`npm install -g` が成功）。`/tmp` は、どのイメージにも、あるはず。
 const EXEC_WORKDIR: &str = "/tmp";
 
-const AMBIGUOUS: &[&str] = &[
-    "-e", "--env", "--env-file", "-u", "--user", "--uid", "--gid", "-w", "--workdir", "--cwd", "--ulimit", "-i",
-    "--interactive", "-t", "--tty", "-d", "--detach", "--debug", "--version", "-h", "--help",
-];
-
-/// `docker` の引数（`-d` `-e` `-i` `-t`）は、そのまま中へ渡る（2026-12-14 実機で確認）。
-/// ほかのコマンドは、確かめていないので、これまでどおり実行しない
+/// `container exec` は、コンテナ ID より後ろの語を、すべて中のコマンドへ渡す（2026-12-15 実機・`container` 1.4.1:
+/// `echo --help -h --version -i -t -d -e X=1 --env Y=2 -w / -u 0 --debug` が、そのまま出た）。
+/// 先頭の語（実行するプログラム）だけは、`-` で始まるものを断る
 fn ambiguous_arg(argv: &[String]) -> Option<&String> {
-    if argv.first().is_some_and(|a| a == "docker") {
-        return None;
-    }
-    argv.iter().find(|a| AMBIGUOUS.contains(&a.as_str()))
+    argv.first().filter(|a| a.starts_with('-'))
 }
 
 fn workdir_for(argv: &[String]) -> &'static str {
@@ -594,7 +584,7 @@ exit 0
         let ac2 = f2.ac();
         assert!(ac2.start_background("other", &["x".into()]).is_err());
         assert!(ac2.start_background("mrtrial-1", &[]).is_err());
-        assert!(ac2.start_background("mrtrial-1", &["app".into(), "-e".into(), "X=1".into()]).is_err());
+        assert!(ac2.start_background("mrtrial-1", &["-e".into(), "X=1".into()]).is_err());
         assert!(ac2.read_server_log("other", 5).is_err());
         assert!(f2.calls().is_empty());
         // ログは、固定のパスの末尾だけを読む
@@ -611,18 +601,18 @@ exit 0
     }
 
     #[test]
-    fn exec_refuses_foreign_containers_empty_commands_and_ambiguous_flags() {
+    fn exec_refuses_foreign_containers_empty_commands_and_leading_flags() {
         let f = Fake::new();
         let ac = f.ac();
         assert!(ac.exec("other", &["ls".into()], Duration::from_secs(5)).is_err());
         assert!(ac.exec("mrtrial-1", &[], Duration::from_secs(5)).is_err());
-        for flag in ["-e", "--env", "-u", "--user", "-w", "-d", "-i", "-t", "--help"] {
-            let e = ac.exec("mrtrial-1", &["pip".into(), "install".into(), flag.into(), ".".into()], Duration::from_secs(5)).unwrap_err();
-            assert!(e.to_string().contains("見分けが付かない"), "{flag}: {e}");
-        }
+        let e = ac.exec("mrtrial-1", &["--env".into(), "X=1".into()], Duration::from_secs(5)).unwrap_err();
+        assert!(e.to_string().contains("見分けが付かない"), "{e}");
         assert!(f.calls().is_empty(), "何も呼んでいない");
-        // 紛れない引数は通る
-        assert!(ac.exec("mrtrial-1", &["pip".into(), "install".into(), "-r".into(), "req.txt".into()], Duration::from_secs(5)).is_ok());
+        // プログラム名より後ろの語は、そのまま中へ渡る
+        ac.exec("mrtrial-1", &["markitdown".into(), "--help".into()], Duration::from_secs(5)).unwrap();
+        ac.exec("mrtrial-1", &["tool".into(), "-i".into(), "a.pdf".into()], Duration::from_secs(5)).unwrap();
+        assert_eq!(f.calls(), ["exec -w /tmp mrtrial-1 markitdown --help", "exec -w /tmp mrtrial-1 tool -i a.pdf"]);
     }
 
     #[test]
