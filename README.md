@@ -14,6 +14,7 @@ The window, the CLI messages and the AI evaluation are in Japanese when your Mac
 2. **Fetch** the README, manifests, install scripts and license through the GitHub API. Nothing is executed.
 3. **Evaluate** with Claude: what you can do with it, what you need to start, where it runs, install candidates and risks. Quotes are checked against the fetched files.
 4. **Try** an allowed install command in a container, after you approve the exact command in Terminal. The container is deleted afterwards.
+5. **Run it on a sample file** in the container after installing, and look at what comes out (see [below](#try-it-with-a-sample-file)).
 
 It can also show the README in the window and translate it into your Mac's language.
 
@@ -55,12 +56,25 @@ mrtrial fetch                                 # read files from GitHub
 mrtrial eval                                  # calls Claude (asks first)
 mrtrial plan                                  # which install commands can run
 mrtrial run <item-id> --pick <n>              # run in a container (asks in Terminal)
+mrtrial run <item-id> --pick <n> --sample     # install, then process a sample file
 mrtrial report                                # Markdown report
 ```
+
+## Try it with a sample file
+
+This is for seeing whether a tool works, not only whether it installs. MrTrial replaces the input in the README's usage example with a small bundled sample (text, CSV, PNG or PDF) and runs it inside the container.
+
+- For now it covers **Python CLIs installed with pip that take one file**.
+- The README needs a usage example. Examples that need an API key or a GPU, run a local script (`python convert.py`) or need a shell are shown as "can't try", with the reason.
+- Only the sample file (read-only) and one output folder are passed into the container. You cannot pass your own files.
+- MrTrial does not judge whether it worked. Open the files it produced and see.
+- After the container is deleted, the output is copied to `~/.mrtrial/sample-runs/<n>/results/`. Only regular txt, md, json, csv, png, jpg, jpeg, gif and pdf files are copied (up to 100 files, 20 MB each).
+- Items evaluated earlier need to be evaluated again to get a usage example.
 
 ## Before you trust it
 
 - **The container can reach the network.** Your files, environment variables and secrets are not passed into it, but outbound connections are not blocked.
+- **Files from a sample run were made by the program you are checking.** Open them as you would any file from an unknown source.
 - **The evaluation can be wrong.** A repository can contain text written to mislead an AI. Treat the result as a reading aid, and read each command before you approve it.
 - Only some files are read (up to 12, with size limits). The program's source code is not reviewed.
 - Containers cover Python, Node.js, uv and Docker based installs. Projects that need API keys or an outside service usually cannot be verified end to end.
@@ -87,7 +101,7 @@ Evaluation and translation are billed to your Anthropic API key.
 
 ## Where data is stored
 
-`~/.mrtrial/` (records in `try.db`). Deleting the folder removes them. Container images stay until you remove them with `container image rm`.
+`~/.mrtrial/` (records in `try.db`). Deleting the folder removes them. Inputs and results of sample runs are in `sample-runs/`. Container images stay until you remove them with `container image rm`.
 
 ## License
 
