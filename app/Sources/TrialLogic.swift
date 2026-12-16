@@ -29,6 +29,49 @@ enum ServeParse: Equatable {
 
 /// 画面が守るべき判断を、画面から切り離したもの（試験できるように）
 enum TrialRules {
+    /// 外向きの通信を開ける道具の順（core の表と同じ。押した順ではなく、この順で `--allow` に渡す）
+    static let egressToolOrder = ["uvx", "pip", "npm", "github"]
+
+    static func egressLabel(_ name: String) -> String { name == "github" ? "GitHub" : name }
+
+    /// 押した道具を、決まった順の `--allow` の値にする。知らない名前は捨てる（core が受け付けないため）
+    static func allowValue(_ selected: Set<String>) -> [String] {
+        egressToolOrder.filter { selected.contains($0) }
+    }
+
+    /// 入れ方のコマンドが使う道具（ヒントの文字を出すだけ。自動では押さない）。分からなければ nil
+    static func hintTool(forCommand command: String) -> String? {
+        let w = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        switch w.first ?? "" {
+        case "pip", "pip3": return "pip"
+        case "python", "python3": return w.count >= 3 && w[1] == "-m" && w[2] == "pip" ? "pip" : nil
+        case "uv": return w.count >= 2 && w[1] == "pip" ? "pip" : "uvx"
+        case "uvx": return "uvx"
+        case "npm", "npx": return "npm"
+        default: return nil
+        }
+    }
+
+    /// 見本の行の説明。通信を開けるのは「インストールの段」だけで、動かす段（見本を処理するコマンド）は閉じる。
+    /// 推奨は、インストールのコマンドが使う道具から決める（無ければ、推奨は出さない）
+    /// 入れ方の行の説明。そのコマンドが使う道具を、指定してもらう（分からなければ出さない）
+    static func planEgressHint(command: String) -> String? {
+        guard let t = hintTool(forCommand: command) else { return nil }
+        let l = egressLabel(t)
+        return tr("\(l) を指定してください（この入れ方が \(l) を使います）", "Please select \(l) (this install uses it)")
+    }
+
+    static func sampleEgressHint(installCommand: String?, chosen: [String]) -> String {
+        let phase = tr("開けるのはインストールの間だけで、見本を処理するコマンドを動かす間は閉じます。", "Hosts are open only while installing; they are closed while the sample command runs.")
+        guard let c = installCommand else { return tr("新しいコンテナで始めます。", "Starts in a new container.") + "\n" + phase }
+        var first = tr("新しいコンテナで「\(c)」を実行します。", "Runs \"\(c)\" in a new container.")
+        // 実行のたびに新しいコンテナ。指定が無いと、インストールの段で失敗する
+        if let t = hintTool(forCommand: c), !chosen.contains(t) {
+            first += tr("下のボタンで \(egressLabel(t)) を指定してください。", " Select \(egressLabel(t)) with the buttons below.")
+        }
+        return first + "\n" + phase
+    }
+
     /// 「コンテナで実行…」のボタンを出すか。隔離で実行できれば出す。
     /// injection の疑いがあっても出す（怪しいものを試すためのコンテナ）。警告は、窓と、端末の承認の画面に出る
     static func showRunButton(runnableInSandbox: Bool) -> Bool {

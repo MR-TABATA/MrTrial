@@ -9,6 +9,7 @@
 //! 数値（時間・出力の長さ）は、**初期値で、未計測**。測ってから決める。
 
 use super::db::{NewRun, TryDb};
+use super::egress;
 use super::eval::fnv1a_hex;
 use super::isolation::{image_for, needs_repo, ContainerSpec, Isolation, Publish, SampleMounts, DOCKER_IMAGE, NAME_PREFIX, REPO_DIR};
 use super::plan::{PlanEntry, Status};
@@ -77,6 +78,8 @@ pub struct Prepared {
     pub serve_extra: Vec<String>,
     /// 見本の実行
     pub sample: Option<SampleRun>,
+    /// 利用者が押した、道具ごとのボタン。空なら、外へ出る道は無い（中継も起動しない・環境変数も渡さない）。承認の目印に含める
+    pub egress: Vec<egress::Tool>,
 }
 
 /// 見本の実行: 1 件目がインストール、そのあと確認（失敗しても先へ進む）、最後が使用例
@@ -99,11 +102,30 @@ pub struct ServeOpts {
 impl Prepared {
     /// 承認の目印。公開するポートも含める（承認した画面と、実行する内容が違わないように）
     pub fn expected_hash(&self) -> String {
-        let base = approval_hash(&self.image, &self.commands);
+        let mut base = approval_hash(&self.image, &self.commands);
+        if !self.egress.is_empty() {
+            base = fnv1a_hex(&format!("{}|egress={}", base, self.egress.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(",")));
+        }
         match (self.serve, &self.sample) {
             (Some(s), _) => fnv1a_hex(&format!("{}|serve={}:{}", base, s.host_port, s.container_port)),
             (None, Some(x)) => fnv1a_hex(&format!("{}|sample={}", base, x.kind.as_str())),
             (None, None) => base,
+        }
+    }
+
+    /// 押したボタンの道具だけ、外へ出る道を開ける（実行の間だけ）。重なりは除き、決まった順に並べる。目印を作り直す
+    pub fn with_egress(mut self, tools: &[egress::Tool]) -> Self {
+        self.egress = egress::Tool::ALL.into_iter().filter(|t| tools.contains(t)).collect();
+        self.hash = self.expected_hash();
+        self
+    }
+
+    /// 見本の実行で、動かす段にも PyPI の宛先を開けたままにするか。**動かす段に、本当に `uvx`（`uv tool run`）のコマンドがあるときだけ**。
+    /// `uvx` を押しただけ（見本は pip で入れて直接動かす）では、他人のコードが走る間は、すべて閉じる
+    pub fn keeps_pypi_in_run_phase(&self) -> bool {
+        match &self.sample {
+            Some(x) => self.egress.contains(&egress::Tool::Uvx) && self.commands[x.checks.start..].iter().any(|c| egress::is_uvx_command(c)),
+            None => false,
         }
     }
 
@@ -123,12 +145,13 @@ impl Prepared {
 
     /// 見本の実行にする: インストールのあとに、読み込みと `--help` の確認、差し替えた使用例を足す。目印を作り直す
     pub fn with_sample(mut self, plan: &SamplePlan, root: std::path::PathBuf) -> Self {
+        // 動かす段の始まり = ここまでのコマンド（インストールなど）の数。インストールが 2 つ以上でも、clone が先頭に付いても、ずれない
+        let first = self.commands.len();
         let mut add = |argv: Vec<String>, note: &str| {
             self.displays.push(shell_display(&argv));
             self.cautions.push(vec![note.to_string()]);
             self.commands.push(argv);
         };
-        let first = 1;
         if let Some(d) = &plan.dist {
             add(sample::import_check(d), crate::tr!("MrTrial が足した確認: 入れたパッケージを読み込む（失敗しても、次へ進む）", "Check added by MrTrial: import the installed package (continues even if it fails)"));
         }
@@ -280,6 +303,7 @@ pub fn prepare(item_id: i64, evaluation_id: Option<i64>, entries: &[PlanEntry], 
         serve: None,
         serve_extra: vec![],
         sample: None,
+        egress: vec![],
     })
 }
 
@@ -295,7 +319,7 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
         ));
     }
     if p.image == DOCKER_IMAGE {
-        s.push_str(crate::tr!("  ⚠ コンテナ（この実行だけの VM）の中で Docker を動かします。**VM の中の権限は、広げます**。Mac のフォルダと、Mac の Docker は、渡しません。中で取得したイメージは、コンテナと一緒に消えます\n", "  ⚠ Docker runs inside the container (a VM just for this run). **Privileges inside that VM are widened**. No folder or Docker from your Mac is passed in. Images pulled inside are deleted with the container\n"));
+        s.push_str(crate::tr!("  ⚠ コンテナ（この実行だけの VM）の中で Docker を動かします。**VM の中の権限は、広げます**。Mac のフォルダと、Mac の Docker は、渡しません。中で取得したイメージは、コンテナと一緒に削除されます\n", "  ⚠ Docker runs inside the container (a VM just for this run). **Privileges inside that VM are widened**. No folder or Docker from your Mac is passed in. Images pulled inside are deleted with the container\n"));
     }
     for w in &p.warnings {
         s.push_str(&format!("  ⚠ {}\n", w));
@@ -320,21 +344,52 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
             limits.hold_max.as_secs()
         ));
     } else if let Some(x) = &p.sample {
-        s.push_str(&crate::tf!("  渡すもの: 見本のファイル {}（読み取り専用）と、空の出力フォルダだけ。あなたのファイル・環境変数・秘密・ポートは、渡しません\n  出力: 終わったら、普通のファイルで決まった種類のものだけを、{} の下の results へ写します（リンクや実行できるファイルは、写しません）\n", "  Passed in: only the sample file {} (read-only) and an empty output folder. None of your files, environment variables, secrets or ports\n  Output: afterwards, only plain files of known kinds are copied to results under {} (no links or runnable files)\n",
+        let (ja_tail, en_tail) = if p.egress.is_empty() {
+            ("空の出力フォルダだけ。", "an empty output folder.")
+        } else {
+            ("空の出力フォルダ、そして**中継の宛先**（http_proxy・https_proxy など。この Mac の中継のアドレスだけで、秘密ではありません）。", "an empty output folder, and the **proxy address** (http_proxy, https_proxy and so on: only the address of this Mac's proxy, not a secret).")
+        };
+        let tail = if crate::lang::english() { en_tail } else { ja_tail };
+        s.push_str(&crate::tf!("  渡すもの: 見本のファイル {}（読み取り専用）と、{}あなたのファイル・環境変数・秘密・ポートは、渡しません\n  出力: 終わったら、普通のファイルで決まった種類のものだけを、{} の下の results へ写します（リンクや実行できるファイルは、写しません）\n", "  Passed in: only the sample file {} (read-only) and {} None of your files, environment variables, secrets or ports\n  Output: afterwards, only plain files of known kinds are copied to results under {} (no links or runnable files)\n",
             x.kind.file_name(),
+            tail,
             x.root.display()
         ));
-    } else {
+    } else if p.egress.is_empty() {
         s.push_str(crate::tr!("  渡すもの: 何もなし（環境変数・秘密・ホストのフォルダ・ポートは、渡しません）\n", "  Passed in: nothing (no environment variables, secrets, host folders or ports)\n"));
+    } else {
+        s.push_str(crate::tr!("  渡すもの: **中継の宛先**（http_proxy・https_proxy など。この Mac の中継のアドレスだけで、秘密ではありません）だけ。環境変数・秘密・ホストのフォルダ・ポートは、ほかに渡しません\n", "  Passed in: only the **proxy address** (http_proxy, https_proxy and so on: only the address of this Mac's proxy, not a secret). No other environment variables, secrets, host folders or ports\n"));
     }
-    s.push_str(crate::tr!("  ネットワーク: **今の実行方式では、外向きを切っていません**（コンテナの中のものは、外へ通信できます）\n", "  Network: **outbound traffic is not blocked** (whatever runs in the container can reach the network)\n"));
+    if p.serve.is_some() && !p.egress.is_empty() {
+        s.push_str(crate::tr!("  ※ 渡すもの（追加）: **中継の宛先**（http_proxy・https_proxy など。この Mac の中継のアドレスだけで、秘密ではありません）\n", "  * Also passed in: the **proxy address** (http_proxy, https_proxy and so on: only the address of this Mac's proxy, not a secret)\n"));
+    }
+    if p.egress.is_empty() {
+        s.push_str(crate::tr!("  ネットワーク: **外向きは、指定したもの以外はすべて閉じられます**（今回は指定なし。実行ごとの、外へ出られないネットワークに置きます）。インストールなど、外へ出る操作は失敗します。ただし、この Mac が全部の口で待ち受けているサービス（AirPlay など）には、コンテナから届くことがあります\n", "  Network: **all outbound traffic is closed except what you select** (nothing selected this time; the container is put on its own isolated network). Anything that needs the network, such as an install, fails. However, services this Mac listens for on all interfaces (such as AirPlay) can still be reached from the container\n"));
+    } else {
+        s.push_str(crate::tr!("  ネットワーク: **外向きは、押したボタンの宛先だけ開けます**（この実行の間だけ）\n    開けるホスト（名前の完全一致・443 番だけ）:\n", "  Network: **outbound traffic is opened only for the hosts of the buttons you pressed** (for this run only)\n    Hosts to open (exact names, port 443 only):\n"));
+        for t in &p.egress {
+            s.push_str(&format!("      {} … {}\n", t.as_str(), t.hosts().join(" / ")));
+        }
+        match (&p.sample, p.keeps_pypi_in_run_phase()) {
+            (Some(_), true) => s.push_str(&crate::tf!("    ⚠ uvx は、取得と実行が 1 回の操作なので、**動かす間も、{} は開けたままにします**（動かす段でも、他人のコードがここへ出られます）。それ以外の宛先は、動かす段では閉じます\n", "    ⚠ uvx fetches and runs in one step, so **{} stay open while the program runs too** (code from someone else can reach them during the run). All other hosts are closed for the run phase\n", egress::Tool::Uvx.hosts().join(" / "))),
+            (Some(x), false) => {
+                let n = x.checks.start;
+                let range = if n <= 1 { n.to_string() } else { format!("1〜{}", n) };
+                let range_en = if n <= 1 { n.to_string() } else { format!("1-{}", n) };
+                let range = if crate::lang::english() { range_en } else { range };
+                s.push_str(&crate::tf!("    インストールの段（コマンド {}）だけ開け、動かす段（コマンド {} 以降）は、閉じます\n", "    Open only during the install phase (command {}); closed for the run phase (command {} onward)\n", range, n + 1));
+            }
+            (None, _) => {}
+        }
+        s.push_str(crate::tr!("    ※ 開けたホストへは、中身が何でも届きます。中継が見るのはホスト名だけで、中身は見ません\n    ※ この Mac が全部の口で待ち受けているサービス（AirPlay など）には、コンテナから届くことがあります\n", "    * Anything can be sent to the hosts you open. The proxy sees only host names, not the contents\n    * Services this Mac listens for on all interfaces (such as AirPlay) can still be reached from the container\n"));
+    }
     s.push_str(&crate::tf!("  上限（初期値・未計測）: 1 コマンド {} 秒・全体 {} 秒。出力は、末尾 {} 文字だけ記録します\n", "  Limits (initial values, not measured): {} s per command, {} s in total. Only the last {} characters of output are recorded\n",
         limits.per_command.as_secs(),
         limits.total.as_secs(),
         limits.tail_chars
     ));
     s.push_str(&crate::tf!("  承認の目印: {}\n", "  Approval mark: {}\n", p.hash));
-    s.push_str(crate::tr!("  終わったら: 自分が作ったコンテナを消して、残っていないことを確かめます（イメージは残します）\n", "  Afterwards: the container made here is deleted and checked to be gone (the image stays)\n"));
+    s.push_str(crate::tr!("  終わったら: 自分が作ったコンテナと、そのネットワークを消して、残っていないことを確かめます（イメージは残します）\n", "  Afterwards: the container and its network made here are deleted and checked to be gone (the image stays)\n"));
     // サーバーは戻ってこないので、黙って上限まで待つことになる。読み落とさないよう、問いの直前に出す
     if p.serve.is_none() {
         s.push_str(crate::tr!(
@@ -433,11 +488,11 @@ impl RunReport {
                     s.pop();
                 }
                 if self.cleanup == "leftover" {
-                    s.push_str(&crate::tf!("\n⚠ コンテナ {n} が残っている可能性があります。中で動いているものが、動き続けているかもしれません。\n  確かめる: `container list --all`\n  消す: `container delete --force {n}`", "\n⚠ Container {n} may still exist. Whatever runs inside it may still be running.\n  Check: `container list --all`\n  Delete: `container delete --force {n}`",
+                    s.push_str(&crate::tf!("\n⚠ コンテナ（または、その外へ出られないネットワーク）{n} が残っている可能性があります。中で動いているものが、動き続けているかもしれません。\n  確かめる: `container list --all`・`container network list`\n  消す: `container delete --force {n}` のあと `container network delete {n}`", "\n⚠ Container {n} (or its isolated network) may still exist. Whatever runs inside it may still be running.\n  Check: `container list --all` and `container network list`\n  Delete: `container delete --force {n}`, then `container network delete {n}`",
                         n = self.container
                     ));
                 } else {
-                    s.push_str(crate::tr!("\n✓ コンテナを消して、残っていないことを確かめました", "\n✓ Deleted the container and confirmed it is gone"));
+                    s.push_str(crate::tr!("\n✓ コンテナを消して、残っていないことを確かめました（外へ出られないネットワークも消しました）", "\n✓ Deleted the container and confirmed it is gone (the isolated network too)"));
                 }
                 s
             }
@@ -454,6 +509,22 @@ fn read_log(iso: &dyn Isolation, name: &str, lines: usize) -> (String, Option<St
 }
 
 /// サーバーの結果の保存に失敗したら、握りつぶさず、失敗として画面に出す（片付けは、このあとも続く）
+/// 理由の文を、すでにある理由の後ろに足す
+fn append_error(error: &mut Option<String>, m: String) {
+    *error = Some(match error.take() {
+        Some(prev) => crate::tf!("{}／{}", "{} / {}", prev, m),
+        None => m,
+    });
+}
+
+/// 記録の書き込みが失敗しても、後片付けと終了の記録まで進めるために、`?` で抜けずに、失敗として控える
+fn note_record_failure(status: &mut &str, error: &mut Option<String>, what: &str, r: Result<()>) {
+    if let Err(e) = r {
+        *status = "failed";
+        append_error(error, crate::tf!("{}を記録できませんでした: {:#}", "Could not record {}: {:#}", what, e));
+    }
+}
+
 fn note_save_failure(status: &mut &str, error: &mut Option<String>, r: Result<()>) {
     if let Err(e) = r {
         *status = "failed";
@@ -535,11 +606,28 @@ pub fn execute_with(
         },
     };
     let mounts = dirs.as_ref().map(|d| SampleMounts { input: d.input.clone(), work: d.work.clone() });
-    let spec = ContainerSpec { name: name.clone(), image: p.image.clone(), cpus: None, memory_mb: None, publish, nested_docker: p.image == DOCKER_IMAGE, sample: mounts };
-    match iso.create_and_start(&spec) {
-        Err(e) => {
+    // 外へ出られないネットワークを、実行ごとに作って付ける（名前はコンテナと同じ）。外へ出る道は、これから足す中継だけ
+    let spec = ContainerSpec { name: name.clone(), image: p.image.clone(), cpus: None, memory_mb: None, publish, nested_docker: p.image == DOCKER_IMAGE, sample: mounts, network: Some(name.clone()) };
+    // 押したボタンがあるときだけ、Mac 側の中継を、このネットワークのゲートウェイのアドレスだけで起動する（ポートは実行ごとに空きを選ぶ）。
+    // ゲートウェイのアドレスは、コンテナを起動してから Mac 側に現れる（実機 1.8.0）ので、コンテナのあとに起動し、宛先は exec のたびに渡す
+    let mut proxy: Option<egress::EgressProxy> = None;
+    let mut run_phase_closed = false;
+    let created: std::result::Result<(), String> = match iso.create_internal_network(&name) {
+        Err(e) => Err(crate::tf!("外へ出られないネットワークを作れませんでした: {:#}", "Could not create the isolated network: {:#}", e)),
+        Ok(()) => iso.create_and_start(&spec).map_err(|e| crate::tf!("コンテナを作れませんでした: {:#}", "Could not create the container: {:#}", e)).and_then(|_| {
+            if p.egress.is_empty() {
+                return Ok(());
+            }
+            iso.network_gateway(&name).and_then(|gw| egress::EgressProxy::start(gw, &egress::hosts_for(&p.egress))).map(|x| {
+                iso.set_exec_proxy(Some(x.addr()));
+                proxy = Some(x);
+            }).map_err(|e| crate::tf!("外へ出る道（中継）を用意できませんでした: {:#}", "Could not set up the way out (proxy): {:#}", e))
+        }),
+    };
+    match created {
+        Err(m) => {
             status = "failed";
-            error = Some(crate::tf!("コンテナを作れませんでした: {:#}", "Could not create the container: {:#}", e));
+            error = Some(m);
         }
         Ok(()) => {
             for (i, argv) in p.commands[..n_setup].iter().enumerate() {
@@ -553,6 +641,25 @@ pub fn execute_with(
                     status = "aborted";
                     error = Some(crate::tr!("全体の時間の上限に達したので、残りは実行していません", "Reached the total time limit, so the rest was not run").into());
                     break;
+                }
+                // 見本の実行: インストールの段が終わったら、外へ出る道を閉じる（動かす段は、他人のコードが走る本体）。
+                // 環境変数を渡さず、中継の許可リストも空にする（開いたままのトンネルも切れる）。
+                // 動かす段に `uvx`（取得と実行が 1 回）のコマンドが本当にあるときだけ、**PyPI の 2 ホストだけ**を残し、ほかの宛先は閉じる（環境変数も、渡し続ける）。
+                // `uvx` を押しただけでは、残さない（pip で入れて直接動かす見本では、動かす間は、すべて閉じる）。
+                // 閉じられなかったら、他人のコードを走らせずに止める
+                if let (Some(x), Some(px)) = (&p.sample, proxy.as_ref()) {
+                    if i >= x.checks.start && !run_phase_closed {
+                        let keep: &[&str] = if p.keeps_pypi_in_run_phase() { egress::Tool::Uvx.hosts() } else { &[] };
+                        if keep.is_empty() {
+                            iso.set_exec_proxy(None);
+                        }
+                        if let Err(e) = px.set_allow(keep) {
+                            status = "aborted";
+                            error = Some(crate::tf!("動かす段の前に、外へ出る道を閉じられなかったので、実行していません: {:#}", "Could not close the way out before the run phase, so it was not run: {:#}", e));
+                            break;
+                        }
+                        run_phase_closed = true;
+                    }
                 }
                 let timeout = limits.per_command.min(limits.total - elapsed);
                 match iso.exec(&name, argv, timeout) {
@@ -585,7 +692,12 @@ pub fn execute_with(
                         // 見本の実行: インストールが通ったら「入った」と記録する。確認の失敗は、先へ進む
                         if let Some(x) = &p.sample {
                             if i + 1 == x.checks.start && o.exit_code == Some(0) && !o.timed_out {
-                                db.mark_sample(run_id)?;
+                                let marked = db.mark_sample(run_id);
+                                if marked.is_err() {
+                                    // 記録できないまま先へ進まず、後片付けへ進む（`?` で抜けると、コンテナとネットワークが残る）
+                                    note_record_failure(&mut status, &mut error, crate::tr!("見本の実行の途中経過", "the sample run's progress"), marked);
+                                    break;
+                                }
                             }
                             if x.checks.contains(&i) {
                                 continue;
@@ -679,28 +791,67 @@ pub fn execute_with(
         }
     }
 
+    // 中継は、コンテナを消す前に止める（実行が終わったあとは、誰も通さない）
+    iso.set_exec_proxy(None);
+    // 外向きの通信の記録（ボタンを押した実行だけ）。保存できなくても、片付けと終了の記録まで進める
+    if let Some(mut x) = proxy.take() {
+        x.stop();
+        let rows: Vec<super::db::EgressRow> = x.entries().into_iter().map(|e| super::db::EgressRow {
+            verdict: match e.verdict { egress::Verdict::Allow => "allow", egress::Verdict::Deny => "deny" }.into(),
+            host: e.host, port: e.port as i64, reason: e.reason, count: e.count as i64,
+            first_at: e.at.to_rfc3339(), last_at: e.last_at.to_rfc3339(),
+        }).collect();
+        let tools: Vec<String> = p.egress.iter().map(|t| t.as_str().to_string()).collect();
+        let saved = db.save_egress(run_id, &tools, x.dropped() as i64, &rows);
+        note_record_failure(&mut status, &mut error, crate::tr!("外向きの通信の記録", "the outbound-traffic record"), saved);
+    }
+
     // 片付け: 成功でも失敗でも、必ず。消えたことを、別の問い合わせで確かめる
     // 時間切れ・中断のあとも、`container exec` のクライアントを止めただけでは、コンテナの中のプロセスは止まらない。
     // 止まるのは、コンテナを止めて消したとき。失敗したら、1 回だけやり直す（それでも駄目なら、手で消す案内を出す）
-    let clean = |iso: &dyn Isolation| -> bool {
-        let deleted = iso.stop_and_delete(&name);
-        let still = iso.list_owned();
-        matches!((&deleted, &still), (Ok(()), Ok(list)) if !list.contains(&name))
+    // コンテナを消してから、ネットワークを消す（コンテナが付いたままだと、ネットワークは消せない）。どちらも、一覧で、消えたことを確かめる
+    // 消せなかったときは、理由（エラーの中身）を集めて、実行の理由に残す
+    let clean = |iso: &dyn Isolation| -> std::result::Result<(), String> {
+        let mut why: Vec<String> = Vec::new();
+        if let Err(e) = iso.stop_and_delete(&name) {
+            why.push(crate::tf!("コンテナ: {:#}", "container: {:#}", e));
+        }
+        if let Err(e) = iso.delete_network(&name) {
+            why.push(crate::tf!("ネットワーク: {:#}", "network: {:#}", e));
+        }
+        match iso.list_owned() {
+            Err(e) => why.push(crate::tf!("コンテナの一覧を読めない: {:#}", "could not list containers: {:#}", e)),
+            Ok(list) if list.contains(&name) => why.push(crate::tr!("コンテナが、まだ一覧にある", "the container is still listed").to_string()),
+            Ok(_) => {}
+        }
+        match iso.list_owned_networks() {
+            Err(e) => why.push(crate::tf!("ネットワークの一覧を読めない: {:#}", "could not list networks: {:#}", e)),
+            Ok(nets) if nets.contains(&name) => why.push(crate::tr!("ネットワークが、まだ一覧にある", "the network is still listed").to_string()),
+            Ok(_) => {}
+        }
+        if why.is_empty() { Ok(()) } else { Err(why.join("／")) }
     };
-    let mut gone = clean(iso);
-    if !gone {
+    let mut cleaned = clean(iso);
+    if cleaned.is_err() {
         std::thread::sleep(limits.cleanup_retry_wait);
-        gone = clean(iso);
+        cleaned = clean(iso);
+    }
+    let gone = cleaned.is_ok();
+    if let Err(why) = &cleaned {
+        append_error(&mut error, crate::tf!("片付けできなかった理由: {}", "Why cleanup did not finish: {}", why));
     }
     let cleanup = if gone { "deleted" } else { "leftover" };
     // コンテナが消えたあとで、出力を写す（残っていると、写している間に書き換えられる）
     if let (Some(x), Some(d)) = (&p.sample, &dirs) {
         let mut record = SampleRecord { input_kind: x.kind.as_str().into(), dir: d.results.to_string_lossy().into_owned(), ..Default::default() };
+        // 読めなかったもの（写せなかったもの）があれば、作業フォルダを消さずに残す（消すと、二度と取り出せない）
+        let mut lost: Vec<String> = Vec::new();
         let collected = if gone {
-            sample::collect_results(&d.work, &d.results).map(|(files, skipped)| {
+            sample::collect_results_detail(&d.work, &d.results).map(|(files, skipped, unreadable)| {
                 record.files = files;
                 record.skipped = skipped;
-            }).and_then(|_| Ok(std::fs::remove_dir_all(&d.work)?))
+                lost = unreadable;
+            })
         } else {
             Err(anyhow::anyhow!("{}", crate::tr!("コンテナが残っているので、出力は写していません", "The container still exists, so the output was not copied")))
         };
@@ -709,8 +860,20 @@ pub fn execute_with(
             record.copy_error = Some(format!("{:#}", e));
             let m = crate::tf!("出力を写せませんでした: {:#}", "Could not copy the output: {:#}", e);
             error = Some(error.map_or(m.clone(), |prev| crate::tf!("{}／{}", "{} / {}", prev, m)));
+        } else if gone && !lost.is_empty() {
+            status = "failed";
+            let m = crate::tf!("読めなかった出力があります（{}）。作業フォルダは、消さずに残しました: {}", "Some output could not be read ({}). The work folder was kept: {}", lost.join(", "), d.work.display());
+            record.copy_error = Some(m.clone());
+            append_error(&mut error, m);
+        } else if gone {
+            // 写し終えたあとの作業フォルダの削除の失敗は、写し取りの失敗とは別。結果は写せているので、状態は変えず、理由だけ知らせる
+            if let Err(e) = std::fs::remove_dir_all(&d.work) {
+                append_error(&mut error, crate::tf!("結果は写せましたが、作業フォルダを消せませんでした（{}）: {}", "The results were copied, but the work folder could not be deleted ({}): {}", d.work.display(), e));
+            }
         }
-        db.set_sample_record(run_id, &serde_json::to_string(&record)?)?;
+        // 結果の保存に失敗しても、終了の記録まで進める（`?` で抜けると、実行が「実行中」のまま残る）
+        let saved = serde_json::to_string(&record).map_err(anyhow::Error::from).and_then(|j| db.set_sample_record(run_id, &j));
+        note_record_failure(&mut status, &mut error, crate::tr!("見本の結果", "the sample result"), saved);
     }
     let size_after = iso.data_size_kb().map(|v| v as i64);
     db.finish_run(run_id, status, error.as_deref(), size_after, cleanup)?;
@@ -811,7 +974,7 @@ mod tests {
         let t = approval_text(&p, "fake", true, &Limits::default());
         for want in [
             "品目 7", "fake", "python:3.12-slim（手元にあります）", "1. pip install tinyslug", "2. pip install 'markitdown[all]'",
-            "シェルを通さず", "渡すもの: 何もなし", "外向きを切っていません", "初期値・未計測", &p.hash, "消して、残っていないことを確かめます", "[y/N]",
+            "シェルを通さず", "渡すもの: 何もなし", "外向きは、指定したもの以外はすべて閉じられます", "初期値・未計測", &p.hash, "消して、残っていないことを確かめます", "[y/N]",
         ] {
             assert!(t.contains(want), "{want}\n{t}");
         }
@@ -822,6 +985,111 @@ mod tests {
         e[0] = entry(0, "pip install x --index-url https://evil.example/simple");
         let p = prepare(1, None, &e, &[0]).unwrap();
         assert!(approval_text(&p, "fake", true, &Limits::default()).contains("⚠ --index-url"));
+    }
+
+    /// 承認の画面: ボタンを押さない実行は「指定したもの以外はすべて閉じる（指定なし）」、押した実行は、開けるホストの一覧・段・限界の 1 行が出る（日本語・英語）
+    #[test]
+    fn approval_text_for_pressed_buttons_lists_the_hosts_the_phases_and_the_limits() {
+        use super::egress::Tool;
+        let t = |p: &Prepared| approval_text(p, "fake", true, &Limits::default());
+        // 押さない: 「指定なし」。許可の話は出ない
+        let plain = prepare(7, None, &entries(), &[0]).unwrap();
+        let ja = t(&plain);
+        for want in ["外向きは、指定したもの以外はすべて閉じられます", "今回は指定なし", "外へ出る操作は失敗します", "AirPlay", "渡すもの: 何もなし"] {
+            assert!(ja.contains(want), "{want}\n{ja}");
+        }
+        for not in ["開けるホスト", "中継の宛先", "ホスト名だけ", "まだ失敗します"] {
+            assert!(!ja.contains(not), "{not}\n{ja}");
+        }
+        // 押した（見本の実行ではない）
+        let direct = prepare(7, None, &entries(), &[0]).unwrap().with_egress(&[Tool::Npm, Tool::Pip]);
+        let ja = t(&direct);
+        for want in ["外向きは、押したボタンの宛先だけ開けます", "名前の完全一致・443 番だけ", "pip … pypi.org / files.pythonhosted.org", "npm … registry.npmjs.org",
+            "中継の宛先", "秘密ではありません", "中身が何でも届きます", "ホスト名だけで、中身は見ません", "AirPlay"] {
+            assert!(ja.contains(want), "{want}\n{ja}");
+        }
+        assert!(!ja.contains("今回は指定なし") && !ja.contains("github.com"), "押していない道具は出ない\n{ja}");
+        assert!(!ja.contains("動かす段"), "見本の実行ではないので、段の話は出ない\n{ja}");
+        assert!(ja.contains(&direct.hash));
+        // 英語
+        crate::lang::test_english(true);
+        let en = t(&direct);
+        crate::lang::test_english(false);
+        for want in ["opened only for the hosts of the buttons you pressed", "exact names, port 443 only", "pip … pypi.org / files.pythonhosted.org", "proxy address", "not a secret", "Anything can be sent", "sees only host names"] {
+            assert!(en.contains(want), "{want}\n{en}");
+        }
+        assert!(!en.contains("外向き"), "{en}");
+        crate::lang::test_english(true);
+        let en_plain = t(&plain);
+        crate::lang::test_english(false);
+        assert!(en_plain.contains("all outbound traffic is closed except what you select") && en_plain.contains("fails. However"), "{en_plain}");
+    }
+
+    /// 動かす段で PyPI を開けたままにする条件: uvx を指定している **かつ**、動かす段のコマンドそのものが `uvx` / `uv tool run`。
+    /// どちらかが欠けたら、閉じる（インストールの段だけが uvx の場合・見本でない実行も、閉じる）
+    #[test]
+    fn pypi_stays_open_in_the_run_phase_only_when_uvx_is_pressed_and_the_run_phase_really_runs_uvx() {
+        use super::egress::Tool;
+        let plan = |usage: &[&str]| crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: usage.iter().map(|s| s.to_string()).collect(), help: vec!["conv".into(), "--help".into()], dist: Some("conv".into()),
+        };
+        let sample = |usage: &[&str]| prepare(7, None, &entries(), &[0]).unwrap().with_sample(&plan(usage), "/x/sample-runs".into());
+        let cases: [(&[&str], &[Tool], bool); 7] = [
+            (&["uvx", "x"], &[Tool::Uvx], true),
+            (&["uv", "tool", "run", "x"], &[Tool::Uvx], true),
+            (&["uvx", "x"], &[Tool::Uvx, Tool::Pip, Tool::Npm, Tool::GitHub], true),
+            (&["conv", "/trial/in/sample.txt"], &[Tool::Uvx], false),   // pip で入れて直接動かす: uvx を指定しただけ
+            (&["uv", "tool", "install", "x"], &[Tool::Uvx], false),
+            (&["uvx", "x"], &[Tool::Pip], false),                         // 動かす段は uvx だが、uvx を指定していない
+            (&["uvx", "x"], &[], false),
+        ];
+        for (usage, tools, want) in cases {
+            assert_eq!(sample(usage).with_egress(tools).keeps_pypi_in_run_phase(), want, "{usage:?} {tools:?}");
+        }
+        // インストールの段（最初のコマンド）だけが uvx: 動かす段は閉じる
+        let mut p = sample(&["conv", "/trial/in/sample.txt"]);
+        p.commands[0] = vec!["uvx".into(), "x".into()];
+        assert!(!p.with_egress(&[Tool::Uvx]).keeps_pypi_in_run_phase());
+        // 見本でない実行は、段が無い（全体が開いている）ので、この判定の対象外
+        let mut plain = prepare(7, None, &entries(), &[0]).unwrap();
+        plain.commands[0] = vec!["uvx".into(), "x".into()];
+        assert!(!plain.with_egress(&[Tool::Uvx]).keeps_pypi_in_run_phase());
+    }
+
+    /// 見本の実行: 段（インストールだけ開ける）と、`uvx` の注意
+    #[test]
+    fn approval_text_for_a_sample_run_shows_the_phases_and_the_uvx_warning() {
+        use super::egress::Tool;
+        let plan = crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: vec!["conv".into(), "/trial/in/sample.txt".into()], help: vec!["conv".into(), "--help".into()], dist: Some("conv".into()),
+        };
+        let base = prepare(7, None, &entries(), &[0]).unwrap().with_sample(&plan, "/x/sample-runs".into());
+        let n = base.sample.as_ref().unwrap().checks.start;
+        assert_eq!(n, 1);
+        let ja = approval_text(&base.clone().with_egress(&[Tool::Pip]), "fake", true, &Limits::default());
+        for want in ["インストールの段（コマンド 1）だけ開け、動かす段（コマンド 2 以降）は、閉じます", "空の出力フォルダ、そして**中継の宛先**", "pip … pypi.org"] {
+            assert!(ja.contains(want), "{want}\n{ja}");
+        }
+        assert!(!ja.contains("uvx は、取得と実行"), "{ja}");
+        // uvx も押した。ただし見本は pip で入れて直接動かす（uvx は使わない）: 閉じる。uvx の注意は出さない
+        let ja = approval_text(&base.clone().with_egress(&[Tool::Pip, Tool::Uvx]), "fake", true, &Limits::default());
+        assert!(ja.contains("動かす段（コマンド 2 以降）は、閉じます") && !ja.contains("uvx は、取得と実行"), "{ja}");
+        // 動かす段に、本当に uvx のコマンドがある: 閉じない。注意が出る
+        let mut real = base.clone();
+        let last = real.commands.len() - 1;
+        real.commands[last] = vec!["uvx".into(), "conv".into(), "/trial/in/sample.txt".into()];
+        let ja = approval_text(&real.with_egress(&[Tool::Pip, Tool::Uvx]), "fake", true, &Limits::default());
+        assert!(ja.contains("uvx は、取得と実行が 1 回の操作なので、**動かす間も、pypi.org / files.pythonhosted.org は開けたままにします**") && ja.contains("それ以外の宛先は、動かす段では閉じます") && !ja.contains("動かす段（コマンド"), "{ja}");
+        // 押さない: 渡すものは今のまま
+        let ja = approval_text(&base, "fake", true, &Limits::default());
+        assert!(ja.contains("と、空の出力フォルダだけ。") && ja.contains("外向きは、指定したもの以外はすべて閉じられます") && !ja.contains("中継"), "{ja}");
+        crate::lang::test_english(true);
+        let en = approval_text(&base.clone().with_egress(&[Tool::Pip]), "fake", true, &Limits::default());
+        crate::lang::test_english(false);
+        assert!(en.contains("Open only during the install phase (command 1); closed for the run phase (command 2 onward)"), "{en}");
+        assert!(en.contains("an empty output folder, and the **proxy address**"), "{en}");
     }
 
     #[test]
@@ -844,9 +1112,12 @@ mod tests {
         let st = iso.state.lock().unwrap();
         assert_eq!(st.exec_argvs, p.commands);
         let name = format!("mrtrial-{}", r.run_id.unwrap());
-        assert_eq!(st.calls[0], format!("create {} python:3.12-slim", name));
-        assert_eq!(st.calls.last().unwrap(), &format!("delete {}", name));
-        assert!(st.containers.is_empty());
+        assert_eq!(st.calls[0], format!("network-create {}", name), "先に、外へ出られないネットワークを作る");
+        assert_eq!(st.calls[1], format!("create {} python:3.12-slim", name));
+        let n = st.calls.len();
+        assert_eq!(&st.calls[n - 2..], &[format!("delete {}", name), format!("network-delete {}", name)], "コンテナを消してから、ネットワークを消す");
+        assert_eq!(st.attached, vec![Some(name.clone())], "コンテナは、そのネットワークに付ける");
+        assert!(st.containers.is_empty() && st.networks.is_empty());
         drop(st);
 
         let row = db.get_run(r.run_id.unwrap()).unwrap().unwrap();
@@ -990,6 +1261,54 @@ mod tests {
         assert!(approval_text(&docker, "fake", true, &limits).contains("応答まで 600 秒"));
         let python = prepare(1, None, &entries(), &[0]).unwrap().with_serve(serve, &[]).unwrap();
         assert!(approval_text(&python, "fake", true, &limits).contains("応答まで 120 秒"));
+    }
+
+    /// サーバー型で `--allow` を付けた実行: 承認の画面に「中継の宛先」が出て、準備にもサーバーの起動にも宛先が渡り、
+    /// 動かし続ける間は中継が生きていて、終わると止まり、記録が残る
+    #[test]
+    fn serve_with_a_pressed_button_passes_the_proxy_to_setup_and_server_and_stops_it_afterwards() {
+        use std::io::{Read, Write};
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        let p = serve_prepared(item).with_egress(&[egress::Tool::Pip]);
+        assert_ne!(p.hash, serve_prepared(item).hash);
+        assert_eq!(p.hash, p.expected_hash());
+        let probe = |_: u16| true;
+        let denied_during_hold = std::cell::RefCell::new(String::new());
+        let hold = |_: &str, _: &str, _: &dyn Fn() -> bool, _: Duration| {
+            // 動かし続ける間: 中継は生きている（コンテナの代わりに、拒否される宛先へ要求を送る）
+            let addr = iso.state.lock().unwrap().exec_proxy.expect("動かし続ける間は、宛先が設定されている");
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(b"CONNECT evil.test:443 HTTP/1.1\r\n\r\n").unwrap();
+            let mut b = Vec::new();
+            let _ = s.read_to_end(&mut b);
+            *denied_during_hold.borrow_mut() = String::from_utf8_lossy(&b).lines().next().unwrap_or("").to_string();
+            StopReason::User
+        };
+        let hooks = ServeHooks { probe: &probe, hold: &hold };
+        let seen = std::cell::RefCell::new(String::new());
+        let confirm = |t: &str| -> Result<bool> {
+            *seen.borrow_mut() = t.to_string();
+            Ok(true)
+        };
+        let r = execute_with(&db, &iso, &p, &fast(), &confirm, Some(&hooks)).unwrap();
+        assert_eq!((r.status.as_str(), r.cleanup.as_str()), ("ok", "deleted"), "{:?}", r.error);
+        let text = seen.borrow().clone();
+        assert!(text.contains("中継の宛先") && text.contains("pip … pypi.org / files.pythonhosted.org") && text.contains("公開するポート"), "{text}");
+        assert_eq!(*denied_during_hold.borrow(), "HTTP/1.1 403 Forbidden");
+        let st = iso.state.lock().unwrap();
+        let addr = st.exec_proxies[0].expect("準備の exec に、宛先が渡る");
+        assert_eq!(st.background_proxies, [Some(addr)], "サーバーの起動にも、同じ宛先が渡る");
+        assert!(st.exec_proxy.is_none(), "終わったら、宛先の設定は外れる");
+        drop(st);
+        let t = std::time::Instant::now();
+        while std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(), "終わったら、中継は止まる");
+        let rec = db.run_egress(r.run_id.unwrap()).unwrap().expect("記録が残る");
+        assert_eq!(rec.tools, ["pip"]);
+        assert!(rec.entries.iter().any(|e| e.host == "evil.test" && e.verdict == "deny"), "{:?}", rec.entries);
     }
 
     #[test]
@@ -1294,6 +1613,141 @@ mod tests {
     }
 
     #[test]
+    fn network_creation_failure_fails_the_run_without_creating_a_container_and_still_cleans_up() {
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        iso.state.lock().unwrap().fail_network_create = true;
+        let p = prepare(item, None, &entries(), &[0]).unwrap();
+        let r = execute(&db, &iso, &p, &Limits::default(), &yes).unwrap();
+        assert_eq!((r.status.as_str(), r.executed, r.cleanup.as_str()), ("failed", 0, "deleted"), "{:?}", r);
+        assert!(r.error.as_deref().unwrap().contains("外へ出られないネットワークを作れませんでした"), "{:?}", r.error);
+        let st = iso.state.lock().unwrap();
+        assert!(!st.calls.iter().any(|c| c.starts_with("create ")), "ネットワークが無いまま、コンテナは作らない: {:?}", st.calls);
+        assert!(st.calls.iter().any(|c| c.starts_with("network-delete ")), "作れなくても、片付けは試みる");
+        drop(st);
+        assert_eq!(db.get_run(r.run_id.unwrap()).unwrap().unwrap().status, "failed");
+    }
+
+    /// ボタンを押さない実行は、中継も起動せず、ゲートウェイも調べず、環境変数も渡さない
+    #[test]
+    fn without_a_pressed_button_there_is_no_proxy_no_gateway_lookup_and_no_environment() {
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        let p = prepare(item, None, &entries(), &[0]).unwrap();
+        assert!(p.egress.is_empty());
+        let r = execute(&db, &iso, &p, &Limits::default(), &yes).unwrap();
+        assert_eq!(r.status, "ok");
+        let st = iso.state.lock().unwrap();
+        assert_eq!(st.exec_proxies, [None]);
+        assert!(!st.calls.iter().any(|c| c.starts_with("network-gateway")), "{:?}", st.calls);
+    }
+
+    /// 押したボタンの実行: ゲートウェイで中継を起動し、その宛先を渡す。終わると、中継は止まる。許可は、押した道具の宛先だけ
+    #[test]
+    fn a_pressed_button_starts_a_proxy_at_the_gateway_passes_its_address_and_stops_it_afterwards() {
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        let p = prepare(item, None, &entries(), &[0]).unwrap().with_egress(&[egress::Tool::Npm, egress::Tool::Pip, egress::Tool::Pip]);
+        assert_eq!(p.egress, [egress::Tool::Pip, egress::Tool::Npm], "重なりは除き、決まった順");
+        let plain = prepare(item, None, &entries(), &[0]).unwrap();
+        assert_ne!(p.hash, plain.hash, "承認の目印に、開けた道が入る");
+        assert_eq!(p.hash, p.expected_hash());
+        assert_ne!(p.hash, plain.clone().with_egress(&[egress::Tool::Pip]).hash);
+        let r = execute(&db, &iso, &p, &Limits::default(), &yes).unwrap();
+        assert_eq!(r.status, "ok");
+        let addr = {
+            let st = iso.state.lock().unwrap();
+            assert_eq!(st.calls.iter().filter(|c| c.starts_with("network-gateway")).count(), 1);
+            st.exec_proxies[0].expect("宛先が渡される")
+        };
+        assert!(addr.ip().is_loopback() && addr.port() != 0, "試験では、ゲートウェイの代わりにループバック: {addr}");
+        // 実行が終わったあとは、待ち受けが無い
+        let t = std::time::Instant::now();
+        let mut refused = false;
+        while t.elapsed() < Duration::from_secs(3) {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+                refused = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(refused, "実行が終わったら、中継は止まる");
+    }
+
+    /// 実行の間に中継へ届いた要求が、実行の記録として保存される（拒否だけ。許可は egress.rs の試験で確かめている）。
+    /// ボタンを押さない実行は、記録を作らない
+    #[test]
+    fn the_proxy_log_of_a_pressed_run_is_saved_with_the_run_and_an_unpressed_run_saves_nothing() {
+        use std::io::{Read, Write};
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        iso.state.lock().unwrap().on_exec = Some(std::sync::Arc::new(|addr| {
+            let addr = addr.expect("中継の宛先が渡されている");
+            for req in ["CONNECT evil.test:443 HTTP/1.1\r\n\r\n", "CONNECT evil.test:443 HTTP/1.1\r\n\r\n", "CONNECT pypi.org:22 HTTP/1.1\r\n\r\n", "GET http://x.test/ HTTP/1.1\r\n\r\n"] {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(req.as_bytes()).unwrap();
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                assert!(String::from_utf8_lossy(&b).starts_with("HTTP/1.1 40"), "拒否される");
+            }
+        }));
+        let p = prepare(item, None, &entries(), &[0]).unwrap().with_egress(&[egress::Tool::Pip, egress::Tool::Npm]);
+        let r = execute(&db, &iso, &p, &Limits::default(), &yes).unwrap();
+        assert_eq!(r.status, "ok", "{:?}", r.error);
+        let rec = db.run_egress(r.run_id.unwrap()).unwrap().expect("ボタンを押した実行は、記録がある");
+        assert_eq!(rec.tools, ["pip", "npm"]);
+        assert_eq!(rec.dropped, 0);
+        let find = |host: &str, port: i64| rec.entries.iter().find(|e| e.host == host && e.port == port).unwrap_or_else(|| panic!("{host}:{port} が無い: {:?}", rec.entries));
+        let e = find("evil.test", 443);
+        assert_eq!((e.verdict.as_str(), e.count), ("deny", 2), "同じ宛先は 1 件にまとめて数える");
+        assert_eq!(find("pypi.org", 22).verdict, "deny", "許可したホストでも、443 以外は拒否");
+        assert!(rec.entries.iter().all(|e| e.verdict == "deny"));
+        assert!(rec.entries.iter().any(|e| e.host == "x.test"), "CONNECT 以外も、拒否として残る: {:?}", rec.entries);
+
+        // 押さない実行: 記録を作らない
+        let iso2 = FakeIsolation::new();
+        let plain = prepare(item, None, &entries(), &[0]).unwrap();
+        let r2 = execute(&db, &iso2, &plain, &Limits::default(), &yes).unwrap();
+        assert_eq!(db.run_egress(r2.run_id.unwrap()).unwrap(), None);
+    }
+
+    #[test]
+    fn when_the_gateway_cannot_be_found_nothing_goes_out_and_no_container_is_made() {
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        iso.state.lock().unwrap().fail_gateway = true;
+        let p = prepare(item, None, &entries(), &[0]).unwrap().with_egress(&[egress::Tool::Pip]);
+        let r = execute(&db, &iso, &p, &Limits::default(), &yes).unwrap();
+        assert_eq!((r.status.as_str(), r.cleanup.as_str()), ("failed", "deleted"));
+        assert!(r.error.as_deref().unwrap_or("").contains("外へ出る道（中継）を用意できませんでした"), "{:?}", r.error);
+        let st = iso.state.lock().unwrap();
+        assert!(st.exec_proxies.is_empty(), "コマンドは 1 つも実行していない");
+        assert!(st.containers.is_empty() && st.networks.is_empty(), "コンテナもネットワークも消えている");
+    }
+
+    #[test]
+    fn a_leftover_network_is_detected_reported_and_retried_once() {
+        let (db, item) = setup();
+        let iso = FakeIsolation::new();
+        iso.state.lock().unwrap().leak_network = true;
+        let p = prepare(item, None, &entries(), &[0]).unwrap();
+        let limits = Limits { cleanup_retry_wait: Duration::ZERO, ..Limits::default() };
+        let r = execute(&db, &iso, &p, &limits, &yes).unwrap();
+        assert_eq!(r.cleanup, "leftover", "コンテナが消えても、ネットワークが残れば、残りとして扱う");
+        let name = format!("mrtrial-{}", r.run_id.unwrap());
+        let sum = r.summary();
+        assert!(sum.contains("残っている可能性") && sum.contains(&format!("container network delete {name}")), "{sum}");
+        let net_deletes = iso.state.lock().unwrap().calls.iter().filter(|c| c.starts_with("network-delete ")).count();
+        assert_eq!(net_deletes, 2, "1 回だけ、やり直す");
+        assert_eq!(db.get_run(r.run_id.unwrap()).unwrap().unwrap().cleanup, "leftover");
+        // 消せなかった理由が、実行の理由に残る（記録にも残る）
+        let err = r.error.clone().expect("片付けできなかった理由が、エラーに残る");
+        assert!(err.contains("片付けできなかった理由") && err.contains("ネットワークが、まだ一覧にある"), "{err}");
+        assert_eq!(db.get_run(r.run_id.unwrap()).unwrap().unwrap().error.as_deref(), Some(err.as_str()));
+    }
+
+    #[test]
     fn leftover_container_is_detected_and_reported() {
         let (db, item) = setup();
         let iso = FakeIsolation::new();
@@ -1415,7 +1869,9 @@ mod tests {
             assert_eq!(r.cleanup, "deleted", "{label}: {:?}", r);
             let st = iso.state.lock().unwrap();
             assert!(st.containers.is_empty(), "{label}");
-            assert!(st.calls.last().unwrap().starts_with("delete "), "{label}: 最後は片付け");
+            assert!(st.networks.is_empty(), "{label}: ネットワークも消える");
+            let n = st.calls.len();
+            assert!(st.calls[n - 2].starts_with("delete ") && st.calls[n - 1].starts_with("network-delete "), "{label}: 最後は片付け（コンテナ→ネットワーク）: {:?}", st.calls);
         }
     }
 

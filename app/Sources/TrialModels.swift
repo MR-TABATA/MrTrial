@@ -121,6 +121,25 @@ struct TrialDetail: Decodable {
             var copy_error: String? = nil
         }
         let sample: Sample?
+        /// 外向きの通信の記録（道具のボタンを押した実行だけ。押さなかった実行は nil）
+        struct Egress: Decodable {
+            struct Entry: Decodable, Identifiable {
+                let verdict: String   // allow / deny
+                let host: String
+                let port: Int
+                let count: Int
+                let reason: String?
+                var id: String { "\(verdict)|\(host)|\(port)|\(reason ?? "")" }
+            }
+            let tools: [String]
+            let dropped: Int
+            let entries: [Entry]
+            /// 次の実行で押すと、拒否したホストを開けられる道具（押していないものだけ）
+            let suggest: [String]
+            /// どのボタンにも無い、拒否したホスト
+            let uncovered: [String]
+        }
+        var egress: Egress? = nil
         struct Command: Decodable, Identifiable {
             let seq: Int
             let display: String
@@ -152,6 +171,13 @@ struct TrialDetail: Decodable {
         let ports: [Int]
     }
     let serve_hints: ServeHints?
+    /// 開けられる道具の表（宛先は core の表が唯一の根拠。古い core には無い）
+    struct EgressTool: Decodable, Identifiable {
+        let name: String
+        let hosts: [String]
+        var id: String { name }
+    }
+    var egress_tools: [EgressTool]? = nil
     let item: Item
     let fetch: Fetch?
     let refetched_after_evaluation: Bool
