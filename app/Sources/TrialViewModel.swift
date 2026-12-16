@@ -466,7 +466,30 @@ final class TrialViewModel: ObservableObject {
         if !opener(u) { fail(tr("ブラウザを開けませんでした", "Couldn't open the browser"), full: u.absoluteString) }
     }
 
-    /// 窓が前面に戻ったときなどに、選んでいる品目の詳細（実行の記録を含む）を読み直す
+    /// 窓が前面に戻ったとき（端末での実行が終わったあと）に、一覧と、選んでいる品目の詳細を読み直す。
+    /// 一覧の「入る／動く」は実行の記録から決まるので、詳細だけ読み直すと、一覧が古いままになる。
+    /// `reload` と違い、一覧を薄く表示せず（前面に戻るたびに、ちらつかない）、選択もタブも変えない。読み直せなかったら、帯で知らせる
+    func refreshAll() {
+        guard !isBusy, !loading else { return }
+        core.run(args: args(["items"])) { [weak self] ok, out in
+            guard let self = self else { return }
+            guard ok else { self.fail(tr("一覧を読み直せませんでした", "Couldn't refresh the list"), full: out); return }
+            do {
+                let l = try JSONDecoder().decode(TrialList.self, from: Data(out.utf8))
+                self.list = l
+                if let sel = self.selectedId, l.items.contains(where: { $0.item_id == sel }) {
+                    self.loadDetail(sel)
+                } else {
+                    self.selectedId = l.items.first?.item_id
+                    if let id = self.selectedId { self.loadDetail(id) } else { self.detail = nil }
+                }
+            } catch {
+                self.fail(tr("一覧を読み直せませんでした", "Couldn't refresh the list"), full: "\(error.localizedDescription)\n\(out.prefix(400))")
+            }
+        }
+    }
+
+    /// 選んでいる品目の詳細（実行の記録を含む）だけを読み直す
     func refreshDetail() {
         guard let id = selectedId, !isBusy else { return }
         loadDetail(id)

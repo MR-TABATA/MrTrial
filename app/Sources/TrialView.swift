@@ -32,7 +32,7 @@ struct TrialView: View {
         .background(TrialTheme.windowSurface)
         .onAppear { vm.reload() }
         // 実行は、端末の中で進む。窓が前面に戻ったときに、実行の記録を読み直す
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in vm.refreshDetail() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in vm.refreshAll() }
         .sheet(item: $vm.evalSheet) { sheet in
             EvalConfirmView(vm: vm, sheet: sheet).font(.ui(13)).lineSpacing(TrialTheme.lineSpacing)
         }
@@ -457,7 +457,7 @@ struct TrialDetailPane: View {
                 Text(tr("実行は、端末の中で進みます。窓は、前面に戻ったときに読み直します。", "Runs happen in the Terminal. This window reloads when you return to it."))
                     .font(.ui(11.5)).foregroundColor(.secondary)
                 Spacer()
-                Button(action: { vm.refreshDetail() }) { Label(tr("更新", "Refresh"), systemImage: "arrow.clockwise") }
+                Button(action: { vm.refreshAll() }) { Label(tr("更新", "Refresh"), systemImage: "arrow.clockwise") }
                     .buttonStyle(TrialButtonStyle(tone: .quiet))
             }
             ForEach(runs) { r in runRow(r, newestId: runs.first?.id) }

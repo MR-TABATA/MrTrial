@@ -2644,22 +2644,27 @@ mod tests {
 
     /// 見本の実行ができる品目（`pip install conv` と `conv report.pdf -o result.md`）
     fn sample_item(tag: &str) -> (TryDb, i64, PathBuf) {
+        sample_item_with(tag, "conv")
+    }
+
+    /// 入れるパッケージ名を変えられる版（窓の目視・実機の試験で、実在する小さなパッケージを使うため）
+    fn sample_item_with(tag: &str, pkg: &str) -> (TryDb, i64, PathBuf) {
         let path = tmp_db_path(tag);
         let db = TryDb::open(&path).unwrap();
         cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let item = db.list_all_items().unwrap()[0].id;
-        let readme = "pip install conv\n\nconv report.pdf -o result.md\n";
+        let readme = format!("pip install {pkg}\n\n{pkg} report.pdf -o result.md\n");
         let fr = super::super::github::FetchResult {
             topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
-            files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.into() }],
+            files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.clone() }],
             skipped: vec![],
         };
         let fid = db.save_fetch(item, &fr).unwrap();
         let json = serde_json::json!({
             "summary": "デモ", "kind": "cli",
-            "install": [{"method":"pip","command":"pip install conv","source":"README.md","quote":"pip install conv"}],
-            "usage": [{"command":"conv report.pdf -o result.md","source":"README.md","quote":"conv report.pdf -o result.md","input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
+            "install": [{"method":"pip","command":format!("pip install {pkg}"),"source":"README.md","quote":format!("pip install {pkg}")}],
+            "usage": [{"command":format!("{pkg} report.pdf -o result.md"),"source":"README.md","quote":format!("{pkg} report.pdf -o result.md"),"input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
             "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
         }).to_string();
         db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
@@ -3027,16 +3032,17 @@ mod tests {
     fn build_demo_db_for_the_window() {
         use crate::trial::db::{EgressRow, NewRun};
         let out = std::env::var("MRTRIAL_DEMO_DB").expect("MRTRIAL_DEMO_DB");
-        let (db, item, path) = sample_item("demo_window");
+        let pkg = std::env::var("MRTRIAL_DEMO_PKG").unwrap_or_else(|_| "conv".into());
+        let (db, item, path) = sample_item_with("demo_window", &pkg);
         let row = |v: &str, h: &str, reason: Option<&str>, n: i64| EgressRow { verdict: v.into(), host: h.into(), port: 443, reason: reason.map(String::from), count: n, first_at: "t".into(), last_at: "t".into() };
         let r1 = db.create_run(&NewRun { item_id: item, evaluation_id: None, backend: "apple", image: "python:3.12-slim", approval_hash: "h1" }).unwrap();
         db.start_run(r1, "demo-1", None).unwrap();
-        db.add_run_command(r1, 0, &["pip".into(), "install".into(), "conv".into()], Some(1), false, 900, "", "ERROR: Could not find a version that satisfies the requirement conv").unwrap();
+        db.add_run_command(r1, 0, &["pip".into(), "install".into(), pkg.clone()], Some(1), false, 900, "", &format!("ERROR: Could not find a version that satisfies the requirement {pkg}")).unwrap();
         db.finish_run(r1, "failed", Some("インストールに失敗しました"), None, "deleted").unwrap();
         let r2 = db.create_run(&NewRun { item_id: item, evaluation_id: None, backend: "apple", image: "python:3.12-slim", approval_hash: "h2" }).unwrap();
         db.start_run(r2, "demo-2", None).unwrap();
-        db.add_run_command(r2, 0, &["pip".into(), "install".into(), "conv".into()], Some(0), false, 2100, "Successfully installed conv-1.0", "").unwrap();
-        db.add_run_command(r2, 1, &["conv".into(), "report.pdf".into()], Some(1), false, 300, "", "connecting to registry.npmjs.org failed").unwrap();
+        db.add_run_command(r2, 0, &["pip".into(), "install".into(), pkg.clone()], Some(0), false, 2100, &format!("Successfully installed {pkg}-1.0"), "").unwrap();
+        db.add_run_command(r2, 1, &[pkg.clone(), "report.pdf".into()], Some(1), false, 300, "", "connecting to registry.npmjs.org failed").unwrap();
         db.finish_run(r2, "failed", None, None, "deleted").unwrap();
         db.save_egress(r2, &["pip".to_string()], 0, &[
             row("allow", "pypi.org", None, 2), row("allow", "files.pythonhosted.org", None, 1),

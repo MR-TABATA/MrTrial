@@ -1190,6 +1190,92 @@ exit 0
         assert!(failures.borrow().is_empty(), "実機の確認で、期待と違うもの:\n{}", failures.borrow().join("\n"));
     }
 
+    /// 実機（タスク 13 の残り）: (I) 動かす段に本当に `uvx` のコマンドがある見本の実行は、動かす間も PyPI だけ開いたまま・npm は閉じる。
+    /// (J) サーバー型に `pip` を指定した実行は、準備の段にもサーバーの起動にも中継が効く。実際に外へつなぐ（pypi.org・files.pythonhosted.org・
+    /// 拒否される registry.npmjs.org の試み）。LLM は呼ばない。二重の鍵: `#[ignore]` と `MRTRIAL_LIVE_CONTAINER=1`。
+    /// 実行: `MRTRIAL_LIVE_CONTAINER=1 cargo test -p mrtrial live_uvx_run_phase_and_serve -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn live_uvx_run_phase_and_serve_with_allow() {
+        use crate::trial::db::TryDb;
+        use crate::trial::egress::Tool;
+        use crate::trial::plan::{check_command, PlanEntry};
+        use crate::trial::run::{execute, execute_with, prepare, Limits, Prepared, ServeHooks, ServeOpts, StopReason};
+        if std::env::var("MRTRIAL_LIVE_CONTAINER").as_deref() != Ok("1") {
+            return;
+        }
+        let ac = AppleContainer::new("container", Arc::new(AtomicBool::new(false)));
+        let owned = |ac: &AppleContainer| (ac.list_owned().unwrap(), ac.list_owned_networks().unwrap());
+        assert_eq!(owned(&ac), (vec![], vec![]), "始める前に、残りが無いこと");
+        let db = TryDb::open_in_memory().unwrap();
+        let sess = db.create_session("").unwrap();
+        let (item, _) = db.add_item(sess, "https://github.com/o/r", "o/r").unwrap();
+        let entry = |cmd: &str| {
+            let (status, reasons, notes, ecosystem, argv) = check_command(cmd);
+            PlanEntry { index: 0, method: "x".into(), command: cmd.into(), source: "README.md".into(), status, reasons, notes, ecosystem, argv }
+        };
+        let to_cmds = |cmds: Vec<Vec<&str>>| -> Vec<Vec<String>> { cmds.iter().map(|c| c.iter().map(|s| s.to_string()).collect()).collect() };
+        let set = |mut p: Prepared, cmds: Vec<Vec<&str>>| {
+            p.commands = to_cmds(cmds.clone());
+            p.displays = cmds.iter().map(|c| c.join(" ")).collect();
+            p.cautions = cmds.iter().map(|_| vec![]).collect();
+            p
+        };
+        let mut problems: Vec<String> = vec![];
+
+        // I. 入れる段: uvx で ruff（PyPI から取る）。確認（失敗しても進む）: npm へつなぐ試み。使用例: キャッシュなしの uvx（動かす段で、PyPI から取り直す）
+        let npm_try = "import urllib.request as u; u.urlopen('https://registry.npmjs.org/left-pad',timeout=15); print('npm reached')";
+        let root = std::env::temp_dir().join(format!("mrtrial-live-uvx-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: ["uvx", "--no-cache", "ruff", "--version"].iter().map(|s| s.to_string()).collect(),
+            help: ["python", "-c", npm_try].iter().map(|s| s.to_string()).collect(), dist: None,
+        };
+        let p = prepare(item, None, &[entry("uvx ruff --version")], &[0]).unwrap().with_sample(&plan, root.clone()).with_egress(&[Tool::Uvx, Tool::Npm]);
+        println!("[I] 動かす段に uvx のコマンドがある: {}", p.keeps_pypi_in_run_phase());
+        if !p.keeps_pypi_in_run_phase() { problems.push("I: 判定が false".into()); }
+        let r = execute(&db, &ac, &p, &Limits::default(), &|_: &str| Ok(true)).unwrap();
+        let cmds = db.list_run_commands(r.run_id.unwrap()).unwrap();
+        let rec = db.run_egress(r.run_id.unwrap()).unwrap();
+        let exits: Vec<Option<i32>> = cmds.iter().map(|c| c.exit_code).collect();
+        let hosts: Vec<String> = rec.as_ref().map(|r| r.entries.iter().map(|e| format!("{}:{}×{}", e.verdict, e.host, e.count)).collect()).unwrap_or_default();
+        println!("[I] status={} cleanup={} exits={exits:?} 記録={hosts:?} 残り={:?}", r.status, r.cleanup, owned(&ac));
+        println!("[I]   使用例の出力: stdout={:?} stderr={:?}", cmds.last().map(|c| c.stdout_tail.clone()), cmds.last().map(|c| c.stderr_tail.chars().rev().take(160).collect::<String>().chars().rev().collect::<String>()));
+        let pypi_n = rec.as_ref().map(|r| r.entries.iter().filter(|e| e.verdict == "allow" && e.host == "pypi.org").map(|e| e.count).sum::<i64>()).unwrap_or(0);
+        let ok = exits.len() == 3 && exits[0] == Some(0) && exits[1] != Some(0) && exits[2] == Some(0)
+            && rec.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.verdict == "deny" && e.host == "registry.npmjs.org"))
+            && pypi_n >= 2;
+        println!("  {} I 動かす段: 使用例（uvx・キャッシュなし）は PyPI から取れて成功・npm への試みは拒否・PyPI は入れる段と動かす段の両方で許可（pypi.org の許可 {pypi_n} 回）", if ok { "✓" } else { "✗" });
+        if !ok { problems.push(format!("I: exits={exits:?} 記録={hosts:?}")); }
+        if r.cleanup != "deleted" || owned(&ac) != (vec![], vec![]) { problems.push("I: 後片付け".into()); }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // J. サーバー型 + pip: 準備の段（pip install six）と、サーバーの起動（起動時に、環境変数の中継で PyPI を取ってから待ち受ける）
+        let server_code = "import os,urllib.request,http.server; print('PROXY', os.environ.get('https_proxy')); urllib.request.urlopen('https://pypi.org/simple/six/',timeout=30); print('FETCHED'); http.server.test(HandlerClass=http.server.SimpleHTTPRequestHandler, port=8000, bind='0.0.0.0')";
+        let host_port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+        let p = set(prepare(item, None, &[entry("pip install six")], &[0]).unwrap(), vec![vec!["pip", "install", "six"], vec!["python", "-u", "-c", server_code]])
+            .with_serve(ServeOpts { host_port, container_port: 8000 }, &[]).unwrap().with_egress(&[Tool::Pip]);
+        let probe = |port: u16| std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::time::Duration::from_millis(500)).is_ok();
+        let hold = |_: &str, _: &str, _: &dyn Fn() -> bool, _: std::time::Duration| StopReason::User;
+        let hooks = ServeHooks { probe: &probe, hold: &hold };
+        let r = execute_with(&db, &ac, &p, &Limits::default(), &|_: &str| Ok(true), Some(&hooks)).unwrap();
+        let run = db.get_run(r.run_id.unwrap()).unwrap().unwrap();
+        let rec = db.run_egress(r.run_id.unwrap()).unwrap();
+        let hosts: Vec<String> = rec.as_ref().map(|r| r.entries.iter().map(|e| format!("{}:{}×{}", e.verdict, e.host, e.count)).collect()).unwrap_or_default();
+        println!("[J] status={} cleanup={} 記録={hosts:?} 残り={:?} stop={:?}", r.status, r.cleanup, owned(&ac), run.stop_reason);
+        println!("[J]   サーバーのログ: {:?}", run.server_log_tail);
+        let log = run.server_log_tail.clone().unwrap_or_default();
+        let pypi_n = rec.as_ref().map(|r| r.entries.iter().filter(|e| e.verdict == "allow" && e.host == "pypi.org").map(|e| e.count).sum::<i64>()).unwrap_or(0);
+        let ok = r.status == "ok" && log.contains("PROXY http://") && log.contains("FETCHED") && pypi_n >= 2;
+        println!("  {} J サーバー型 + pip: 準備の段とサーバーの起動の両方で中継が効き、サーバーが起動した（pypi.org の許可 {pypi_n} 回）", if ok { "✓" } else { "✗" });
+        if !ok { problems.push(format!("J: status={} error={:?} 記録={hosts:?}", r.status, r.error)); }
+        if r.cleanup != "deleted" || owned(&ac) != (vec![], vec![]) { problems.push("J: 後片付け".into()); }
+
+        assert_eq!(owned(&ac), (vec![], vec![]), "最後に、残りが無いこと");
+        assert!(problems.is_empty(), "実機の確認で、期待と違うもの:\n{}", problems.join("\n"));
+    }
+
     #[test]
     fn full_flow_through_execute_with_the_fake_container_command() {
         use crate::trial::db::TryDb;

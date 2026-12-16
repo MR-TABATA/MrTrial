@@ -427,6 +427,44 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(core.count(containing: "show"), before + 1, "作業中は、読み直さない")
     }
 
+    /// 端末での実行が終わって窓が前面に戻ったとき、一覧の「入る／動く」も新しい記録で読み直す（詳細だけだと、一覧が古いままになる）
+    func testRefreshAllReloadsTheListToo_withoutDimmingItOrChangingTheSelection() throws {
+        let core = FakeCore()
+        reply(core)
+        let vm = makeVM(core)
+        vm.reload()
+        vm.detailTab = .runs
+        XCTAssertEqual(core.count(containing: "items"), 1)
+        let shows = core.count(containing: "show")
+        // 実行が成功した、新しい一覧
+        let updated = itemsSample.replacingOccurrences(of: #""kind":"#, with: #""runs":[{"id":3,"status":"ok","mode":"direct","ready_ms":null}],"kind":"#)
+        core.autoReply = { args in args.contains("items") ? (true, updated) : (args.contains("show") ? (true, showSample) : nil) }
+        vm.refreshAll()
+        XCTAssertEqual(core.count(containing: "items"), 2, "一覧も読み直す")
+        XCTAssertEqual(core.count(containing: "show"), shows + 1, "詳細も読み直す")
+        XCTAssertEqual(vm.list?.items.first?.runs?.first?.status, "ok", "一覧が、新しい記録になる")
+        XCTAssertFalse(vm.loading, "一覧を薄く表示しない（ちらつかない）")
+        XCTAssertEqual(vm.selectedId, 1); XCTAssertEqual(vm.detailTab, .runs, "選択もタブも変えない")
+        vm.busy = "取得中"
+        vm.refreshAll()
+        XCTAssertEqual(core.count(containing: "items"), 2, "作業中は、読み直さない")
+    }
+
+    func testRefreshAllShowsABannerWhenTheListCannotBeRead() throws {
+        let core = FakeCore()
+        reply(core)
+        let vm = makeVM(core)
+        vm.reload()
+        core.autoReply = { args in args.contains("items") ? (false, "壊れた") : nil }
+        vm.refreshAll()
+        XCTAssertEqual(vm.banner, "一覧を読み直せませんでした", "握りつぶさない")
+        XCTAssertEqual(vm.list?.items.count, 1, "古い一覧は、そのまま残す")
+        core.autoReply = { args in args.contains("items") ? (true, "これはJSONではない") : nil }
+        vm.banner = nil
+        vm.refreshAll()
+        XCTAssertNotNil(vm.banner)
+    }
+
     func testSelectingAnotherItemGoesBackToTheOverviewTab() throws {
         let core = FakeCore()
         reply(core)
