@@ -1066,6 +1066,130 @@ exit 0
         }
     }
 
+    /// タスク 13: 実機で、全体を確かめる（本物の `container`・手元のイメージ・**実際に外へつなぐ**。通信先は、指定した道具の宛先だけで、
+    /// どれも小さいもの: pypi.org の six・registry.npmjs.org の left-pad・PyPI の ruff・github.com の octocat/Hello-World）。LLM は呼ばない。
+    /// 二重の鍵: `#[ignore]` と環境変数 `MRTRIAL_LIVE_CONTAINER=1`。
+    /// 実行: `MRTRIAL_LIVE_CONTAINER=1 cargo test -p mrtrial live_whole_egress_flow -- --ignored --nocapture --test-threads=1`
+    /// 各場面は、成否の判定と、終わったあとにコンテナ・ネットワークが残らないことを確かめ、結果を 1 行ずつ出す。
+    #[test]
+    #[ignore]
+    fn live_whole_egress_flow() {
+        use crate::trial::db::TryDb;
+        use crate::trial::egress::Tool;
+        use crate::trial::plan::{check_command, PlanEntry};
+        use crate::trial::run::{execute, prepare, Limits, Prepared};
+        if std::env::var("MRTRIAL_LIVE_CONTAINER").as_deref() != Ok("1") {
+            return;
+        }
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let ac = AppleContainer::new("container", interrupt.clone());
+        let owned = |ac: &AppleContainer| (ac.list_owned().unwrap(), ac.list_owned_networks().unwrap());
+        assert_eq!(owned(&ac), (vec![], vec![]), "始める前に、残りが無いこと");
+        let db = TryDb::open_in_memory().unwrap();
+        let sess = db.create_session("").unwrap();
+        let (item, _) = db.add_item(sess, "https://github.com/o/r", "o/r").unwrap();
+        let entry = |cmd: &str| {
+            let (status, reasons, notes, ecosystem, argv) = check_command(cmd);
+            PlanEntry { index: 0, method: "x".into(), command: cmd.into(), source: "README.md".into(), status, reasons, notes, ecosystem, argv }
+        };
+        // 入れ方は本物の判定を通し、そのあとのコマンドだけ差し替える（確かめたいのは、道具が環境変数の中継に従うか）
+        let with_commands = |mut p: Prepared, cmds: Vec<Vec<&str>>| {
+            p.commands = cmds.iter().map(|c| c.iter().map(|s| s.to_string()).collect()).collect();
+            p.displays = cmds.iter().map(|c| c.join(" ")).collect();
+            p.cautions = cmds.iter().map(|_| vec![]).collect();
+            p.hash = p.expected_hash();
+            p
+        };
+        let failures: std::cell::RefCell<Vec<String>> = Default::default();
+        let run = |label: &str, p: Prepared, tools: &[Tool], limits: &Limits| {
+            let p = p.with_egress(tools);
+            let r = execute(&db, &ac, &p, limits, &|_: &str| Ok(true)).unwrap();
+            let id = r.run_id.unwrap();
+            let cmds = db.list_run_commands(id).unwrap();
+            let rec = db.run_egress(id).unwrap();
+            let left = owned(&ac);
+            let exits: Vec<Option<i32>> = cmds.iter().map(|c| c.exit_code).collect();
+            let hosts: Vec<String> = rec.as_ref().map(|r| r.entries.iter().map(|e| format!("{}:{}{}×{}", e.verdict, e.host, if e.port != 443 { format!(":{}", e.port) } else { String::new() }, e.count)).collect()).unwrap_or_default();
+            println!("[{label}] status={} cleanup={} exits={exits:?} 記録={hosts:?} 残り={left:?}", r.status, r.cleanup);
+            if let Some(c) = cmds.last() {
+                let tail = |s: &str| s.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>().replace('\n', " | ");
+                println!("[{label}]   最後のコマンドの出力の末尾: stdout={:?} stderr={:?}", tail(&c.stdout_tail), tail(&c.stderr_tail));
+            }
+            if left != (vec![], vec![]) || r.cleanup != "deleted" {
+                failures.borrow_mut().push(format!("{label}: 後片付けに問題 cleanup={} 残り={left:?}", r.cleanup));
+            }
+            (r, cmds, rec, id)
+        };
+        let lim = Limits::default();
+        let allowed = |rec: &Option<crate::trial::db::EgressRecord>, host: &str| rec.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.verdict == "allow" && e.host == host));
+        let check = |label: &str, ok: bool, why: String| {
+            println!("  {} {label}: {why}", if ok { "✓" } else { "✗" });
+            if !ok { failures.borrow_mut().push(format!("{label}: {why}")); }
+        };
+
+        // A. npm: 押すと通る・押さないと通らない
+        let npm = || prepare(item, None, &[entry("npm install left-pad")], &[0]).unwrap();
+        let (r, _, rec, _) = run("A1 npm 押す", npm(), &[Tool::Npm], &lim);
+        check("A1 npm を押すと入る", r.status == "ok" && allowed(&rec, "registry.npmjs.org"), format!("status={} error={:?}", r.status, r.error));
+        let (r, _, rec, _) = run("A2 npm 押さない", npm(), &[], &lim);
+        check("A2 押さないと入らず、記録も無い", r.status != "ok" && rec.is_none(), format!("status={}", r.status));
+
+        // B. uvx
+        let (r, _, rec, _) = run("B uvx 押す", prepare(item, None, &[entry("uvx ruff --version")], &[0]).unwrap(), &[Tool::Uvx], &lim);
+        check("B uvx を押すと動く", r.status == "ok" && allowed(&rec, "pypi.org"), format!("status={} error={:?}", r.status, r.error));
+
+        // C. git clone（https）: docker の build が先頭に足す clone（コンテナの中の git が、環境変数の中継に従うか）
+        let docker = || prepare(item, None, &[entry("docker build .")], &[0]).unwrap().with_repo_clone("octocat/Hello-World");
+        let (_, cmds, rec, _) = run("C1 git clone GitHub 押す", docker(), &[Tool::GitHub], &lim);
+        check("C1 clone が通る", cmds.first().is_some_and(|c| c.exit_code == Some(0)) && allowed(&rec, "github.com"), format!("exits={:?}", cmds.iter().map(|c| c.exit_code).collect::<Vec<_>>()));
+        let (_, cmds, _, _) = run("C2 git clone 押さない", docker(), &[], &lim);
+        check("C2 押さないと clone できない", cmds.first().is_some_and(|c| c.exit_code != Some(0)), format!("exits={:?}", cmds.iter().map(|c| c.exit_code).collect::<Vec<_>>()));
+
+        // D. GitHub のアーカイブ（codeload）
+        let py = || prepare(item, None, &[entry("pip install six")], &[0]).unwrap();
+        let fetch = |url: &str| format!("import urllib.request as u; d=u.urlopen('{url}',timeout=30).read(); print('bytes', len(d))");
+        let code_d = fetch("https://codeload.github.com/octocat/Hello-World/tar.gz/refs/heads/master");
+        let (r, _, rec, _) = run("D archive GitHub 押す", with_commands(py(), vec![vec!["python", "-c", code_d.as_str()]]), &[Tool::GitHub], &lim);
+        check("D アーカイブが取れる", r.status == "ok" && allowed(&rec, "codeload.github.com"), format!("status={} error={:?}", r.status, r.error));
+
+        // E. 拒否が出る実行: pip だけ押して、npm の宛先へつなぐ → 拒否が記録され、次に押すボタンの案内に npm が出る
+        let code_e = fetch("https://registry.npmjs.org/left-pad");
+        let (r, _, rec, id) = run("E 拒否が出る", with_commands(py(), vec![vec!["python", "-c", code_e.as_str()]]), &[Tool::Pip], &lim);
+        let denied = rec.as_ref().is_some_and(|r| r.entries.iter().any(|e| e.verdict == "deny" && e.host == "registry.npmjs.org"));
+        let view = crate::trial::cli::egress_view(&db, id).unwrap();
+        check("E 失敗し、拒否が記録される", r.status != "ok" && denied, format!("status={}", r.status));
+        check("E 次に押すボタンの案内に npm が出る", view.as_ref().is_some_and(|v| v.suggest.contains(&Tool::Npm)), format!("suggest={:?}", view.as_ref().map(|v| v.suggest.clone())));
+
+        // F. 見本の実行: インストールの間だけ開け、動かす間は閉じる（動かす段で PyPI へつなごうとして、届かない）
+        let root = std::env::temp_dir().join(format!("mrtrial-live-sample-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: ["python", "-c", "import urllib.request as u; u.urlopen('https://pypi.org/simple/six/',timeout=15); print('reached')"].iter().map(|s| s.to_string()).collect(),
+            help: vec!["python".into(), "--version".into()], dist: Some("six".into()),
+        };
+        let (r, cmds, rec, _) = run("F 見本 pip 押す", py().with_sample(&plan, root.clone()), &[Tool::Pip], &lim);
+        let last = cmds.last().map(|c| c.exit_code);
+        check("F インストールは通り、動かす段では PyPI に届かない", cmds.first().is_some_and(|c| c.exit_code == Some(0)) && last != Some(Some(0)) && allowed(&rec, "pypi.org"), format!("status={} exits={:?}", r.status, cmds.iter().map(|c| c.exit_code).collect::<Vec<_>>()));
+        let (_, cmds, _, _) = run("F2 見本 押さない", py().with_sample(&plan, root.clone()), &[], &lim);
+        check("F2 押さないと、インストールの段で失敗する", cmds.first().is_some_and(|c| c.exit_code != Some(0)), format!("exits={:?}", cmds.iter().map(|c| c.exit_code).collect::<Vec<_>>()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // H. docker pull: レジストリを開けるボタンは無い。全部押しても、VM の中の dockerd は、イメージを取れない
+        let (r, cmds, _, _) = run("H docker pull 全部押す", prepare(item, None, &[entry("docker pull alpine:3")], &[0]).unwrap(), &[Tool::Uvx, Tool::Pip, Tool::Npm, Tool::GitHub], &lim);
+        check("H 押しても取得は閉じられる", r.status != "ok" && cmds.first().is_some_and(|c| c.exit_code != Some(0)), format!("status={} exits={:?}", r.status, cmds.iter().map(|c| c.exit_code).collect::<Vec<_>>()));
+
+        // G. 中断: 実行中に止める → 中断として終わり、コンテナもネットワークも残らない
+        let flag = interrupt.clone();
+        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(8)); flag.store(true, std::sync::atomic::Ordering::SeqCst); });
+        let (r, _, _, _) = run("G 中断", with_commands(py(), vec![vec!["python", "-c", "import time; time.sleep(120)"]]), &[Tool::Pip], &lim);
+        t.join().unwrap();
+        check("G 中断として終わる", r.status == "aborted", format!("status={}", r.status));
+
+        assert_eq!(owned(&ac), (vec![], vec![]), "最後に、残りが無いこと");
+        assert!(failures.borrow().is_empty(), "実機の確認で、期待と違うもの:\n{}", failures.borrow().join("\n"));
+    }
+
     #[test]
     fn full_flow_through_execute_with_the_fake_container_command() {
         use crate::trial::db::TryDb;
