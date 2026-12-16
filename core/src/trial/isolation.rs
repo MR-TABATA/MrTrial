@@ -163,6 +163,10 @@ pub mod fake {
         pub attached: Vec<Option<String>>,
         /// いま設定されている、中継の宛先
         pub exec_proxy: Option<std::net::SocketAddr>,
+        /// exec のたびに呼ばれる（そのときの中継の宛先つき）。コンテナの中の通信の代わりに、試験が中継へつなぐために使う
+        pub on_exec: Option<std::sync::Arc<dyn Fn(Option<std::net::SocketAddr>) + Send + Sync>>,
+        /// start_background のたびに、渡された中継の宛先（サーバー型）
+        pub background_proxies: Vec<Option<std::net::SocketAddr>>,
         /// exec のたびに、渡された中継の宛先（渡さなければ None）
         pub exec_proxies: Vec<Option<std::net::SocketAddr>>,
         /// true なら、ネットワークを作れない
@@ -235,6 +239,8 @@ pub mod fake {
         }
         fn start_background(&self, container: &str, argv: &[String]) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            let px = st.exec_proxy;
+            st.background_proxies.push(px);
             st.calls.push(format!("background {} {}", container, argv.join(" ")));
             if st.fail_background {
                 anyhow::bail!("起動できませんでした（偽）");
@@ -255,6 +261,11 @@ pub mod fake {
             st.exec_argvs.push(argv.to_vec());
             let px = st.exec_proxy;
             st.exec_proxies.push(px);
+            if let Some(h) = st.on_exec.clone() {
+                drop(st);
+                h(px);
+                st = self.state.lock().unwrap();
+            }
             match st.script.pop_front() {
                 Some(Ok(o)) => Ok(o),
                 Some(Err(e)) => Err(anyhow::anyhow!(e)),

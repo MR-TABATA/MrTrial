@@ -8,7 +8,30 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
+
+/// 版 8: 外向きの通信の記録。実行ごとに、押したボタンの道具（`egress_tools`・NULL なら、1 つも押していない）と、
+/// 記録の上限で落とした新しい拒否の数（`egress_dropped`）、宛先ごとの ALLOW・DENY（`run_egress`・追記のみ）
+const MIGRATION_V8: &str = "
+ALTER TABLE runs ADD COLUMN egress_tools TEXT;
+ALTER TABLE runs ADD COLUMN egress_dropped INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE run_egress (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    verdict TEXT NOT NULL CHECK (verdict IN ('allow', 'deny')),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    reason TEXT,
+    count INTEGER NOT NULL,
+    first_at TEXT NOT NULL,
+    last_at TEXT NOT NULL
+);
+CREATE INDEX run_egress_run ON run_egress(run_id);
+CREATE TRIGGER run_egress_no_update BEFORE UPDATE ON run_egress
+BEGIN SELECT RAISE(ABORT, 'run_egress は追記のみです'); END;
+CREATE TRIGGER run_egress_no_delete BEFORE DELETE ON run_egress
+BEGIN SELECT RAISE(ABORT, 'run_egress は追記のみです'); END;
+";
 
 /// 版 7: 見本の実行の結果（写したファイルの一覧と置き場）
 const MIGRATION_V7: &str = "ALTER TABLE runs ADD COLUMN sample_json TEXT;";
@@ -244,6 +267,28 @@ pub struct RunRow {
     pub stop_reason: Option<String>,
 }
 
+/// 外向きの通信の記録（実行ごと）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRecord {
+    /// 押したボタンの道具（押していなければ、空）
+    pub tools: Vec<String>,
+    /// 上限で落とした、新しい拒否の数
+    pub dropped: i64,
+    pub entries: Vec<EgressRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRow {
+    /// `allow` / `deny`
+    pub verdict: String,
+    pub host: String,
+    pub port: i64,
+    pub reason: Option<String>,
+    pub count: i64,
+    pub first_at: String,
+    pub last_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunCommandRow {
     pub seq: i64,
@@ -348,6 +393,12 @@ impl TryDb {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_V7)?;
             tx.execute_batch(&format!("PRAGMA user_version = {};", 7))?;
+            tx.commit()?;
+        }
+        if self.user_version()? < 8 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(MIGRATION_V8)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {};", 8))?;
             tx.commit()?;
         }
         Ok(())
@@ -658,6 +709,39 @@ impl TryDb {
         Ok(())
     }
 
+    /// 外向きの通信の記録を、実行に結びつけて保存する（1 回だけ・1 つの取引）。2 回目は、エラー（追記のみ）
+    pub fn save_egress(&self, run_id: i64, tools: &[String], dropped: i64, entries: &[EgressRow]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if tx.query_row("SELECT COUNT(*) FROM run_egress WHERE run_id = ?1", [run_id], |r| r.get::<_, i64>(0))? > 0
+            || tx.query_row("SELECT egress_tools IS NOT NULL FROM runs WHERE id = ?1", [run_id], |r| r.get::<_, i64>(0))? != 0
+        {
+            anyhow::bail!("{}", crate::tf!("実行 {} の外向きの通信の記録は、すでにあります", "The outbound-traffic record of run {} already exists", run_id));
+        }
+        let n = tx.execute("UPDATE runs SET egress_tools = ?2, egress_dropped = ?3 WHERE id = ?1", params![run_id, tools.join(","), dropped])?;
+        if n != 1 {
+            anyhow::bail!("{}", crate::tf!("実行 {} がありません", "There is no run {}", run_id));
+        }
+        for e in entries {
+            tx.execute(
+                "INSERT INTO run_egress (run_id, verdict, host, port, reason, count, first_at, last_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![run_id, e.verdict, e.host, e.port, e.reason, e.count, e.first_at, e.last_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 実行の、外向きの通信の記録。ボタンを押さなかった実行・古い実行は、None
+    pub fn run_egress(&self, run_id: i64) -> Result<Option<EgressRecord>> {
+        let (tools, dropped): (Option<String>, i64) = self.conn.query_row("SELECT egress_tools, egress_dropped FROM runs WHERE id = ?1", [run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let Some(tools) = tools else { return Ok(None) };
+        let mut stmt = self.conn.prepare("SELECT verdict, host, port, reason, count, first_at, last_at FROM run_egress WHERE run_id = ?1 ORDER BY id")?;
+        let entries = stmt
+            .query_map([run_id], |r| Ok(EgressRow { verdict: r.get(0)?, host: r.get(1)?, port: r.get(2)?, reason: r.get(3)?, count: r.get(4)?, first_at: r.get(5)?, last_at: r.get(6)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Some(EgressRecord { tools: tools.split(',').filter(|t| !t.is_empty()).map(String::from).collect(), dropped, entries }))
+    }
+
     /// 見本の実行で、インストールが通った
     pub fn mark_sample(&self, id: i64) -> Result<()> {
         self.conn.execute("UPDATE runs SET mode = 'sample' WHERE id = ?1", [id])?;
@@ -952,6 +1036,59 @@ mod tests {
         }
     }
 
+    fn egress_row(verdict: &str, host: &str, count: i64) -> EgressRow {
+        EgressRow { verdict: verdict.into(), host: host.into(), port: 443, reason: None, count, first_at: "2026-12-16T00:00:00+00:00".into(), last_at: "2026-12-16T00:00:05+00:00".into() }
+    }
+
+    fn a_run(db: &TryDb) -> i64 {
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        db.create_run(&NewRun { item_id: item, evaluation_id: None, backend: "b", image: "i", approval_hash: "h" }).unwrap()
+    }
+
+    /// 記録は、実行と結びついて読める。ボタンを押さなかった実行（保存していない）は None。押したが 1 件も通信が無い実行は、空の一覧
+    #[test]
+    fn egress_records_are_tied_to_their_run_and_unpressed_runs_have_none() {
+        let db = TryDb::open_in_memory().unwrap();
+        let (r1, r2, r3) = (a_run(&db), a_run(&db), a_run(&db));
+        let mut deny = egress_row("deny", "evil.test", 3);
+        deny.reason = Some("許可リストに無い".into());
+        let rows = vec![egress_row("allow", "pypi.org", 2), deny];
+        db.save_egress(r1, &["pip".to_string(), "npm".to_string()], 4, &rows).unwrap();
+        db.save_egress(r2, &["uvx".to_string()], 0, &[]).unwrap();
+        let got = db.run_egress(r1).unwrap().unwrap();
+        assert_eq!(got, EgressRecord { tools: vec!["pip".into(), "npm".into()], dropped: 4, entries: rows });
+        assert_eq!(db.run_egress(r2).unwrap(), Some(EgressRecord { tools: vec!["uvx".into()], dropped: 0, entries: vec![] }));
+        assert_eq!(db.run_egress(r3).unwrap(), None, "押さなかった実行");
+        // 追記のみ: 2 回目の保存・更新・削除は、できない
+        assert!(db.save_egress(r1, &["pip".to_string()], 0, &[]).is_err());
+        assert!(db.save_egress(r2, &["uvx".to_string()], 0, &[egress_row("allow", "x.test", 1)]).is_err());
+        assert_eq!(db.run_egress(r2).unwrap().unwrap().entries.len(), 0, "失敗した 2 回目は、何も残さない");
+        assert!(db.raw().execute("UPDATE run_egress SET host = 'x'", []).is_err());
+        assert!(db.raw().execute("DELETE FROM run_egress", []).is_err());
+        // 無い実行・不正な結果の値
+        assert!(db.save_egress(9999, &["pip".to_string()], 0, &[]).is_err());
+        assert!(db.save_egress(r3, &["pip".to_string()], 0, &[egress_row("maybe", "a.test", 1)]).is_err());
+        assert_eq!(db.run_egress(r3).unwrap(), None, "途中で失敗したら、押した道具も残さない");
+    }
+
+    /// 版 7 の古い DB は、移行後も読めて、古い実行の記録は None
+    #[test]
+    fn a_version_7_database_is_upgraded_and_old_runs_have_no_egress_record() {
+        let db = TryDb::open_in_memory().unwrap();
+        let r = a_run(&db);
+        db.raw().execute_batch(
+            "DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress;
+             ALTER TABLE runs DROP COLUMN egress_tools; ALTER TABLE runs DROP COLUMN egress_dropped; PRAGMA user_version = 7;",
+        ).unwrap();
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(db.run_egress(r).unwrap(), None);
+        assert_eq!(db.get_run(r).unwrap().unwrap().id, r, "古い実行が読める");
+        db.save_egress(r, &["pip".to_string()], 0, &[egress_row("allow", "pypi.org", 1)]).unwrap();
+        assert_eq!(db.run_egress(r).unwrap().unwrap().entries.len(), 1);
+    }
+
     #[test]
     fn v1_database_is_upgraded_to_latest_without_losing_data() {
         let db = TryDb::open_in_memory().unwrap();
@@ -959,7 +1096,8 @@ mod tests {
         db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
         // 版 1 の状態に戻す（版 2 の表を消して、版を 1 に）
         db.raw().execute_batch(
-            "DROP TRIGGER runs_no_delete; DROP TRIGGER run_commands_no_update; DROP TRIGGER run_commands_no_delete;
+            "DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress;
+             DROP TRIGGER runs_no_delete; DROP TRIGGER run_commands_no_update; DROP TRIGGER run_commands_no_delete;
              DROP TABLE run_commands; DROP TABLE runs; ALTER TABLE items DROP COLUMN removed_at; DROP TABLE translations; PRAGMA user_version = 1;",
         ).unwrap();
         db.migrate().unwrap();
@@ -1105,7 +1243,8 @@ mod tests {
         db.raw()
             .execute_batch(
                 "ALTER TABLE runs DROP COLUMN mode; ALTER TABLE runs DROP COLUMN published_port; ALTER TABLE runs DROP COLUMN ready_ms;
-                 ALTER TABLE runs DROP COLUMN server_log_tail; ALTER TABLE runs DROP COLUMN stop_reason; DROP TABLE translations; ALTER TABLE runs DROP COLUMN serve_container_port; ALTER TABLE runs DROP COLUMN serve_extra_json; ALTER TABLE runs DROP COLUMN sample_json; PRAGMA user_version = 3;",
+                 ALTER TABLE runs DROP COLUMN server_log_tail; ALTER TABLE runs DROP COLUMN stop_reason; DROP TABLE translations; ALTER TABLE runs DROP COLUMN serve_container_port; ALTER TABLE runs DROP COLUMN serve_extra_json; ALTER TABLE runs DROP COLUMN sample_json;
+                 DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress; ALTER TABLE runs DROP COLUMN egress_tools; ALTER TABLE runs DROP COLUMN egress_dropped; PRAGMA user_version = 3;",
             )
             .unwrap();
         db.migrate().unwrap();

@@ -525,6 +525,7 @@ struct TrialDetailPane: View {
             if let e = r.error, !e.isEmpty {
                 Text(e).font(.ui(11.5)).foregroundColor(TrialTheme.danger).textSelection(.enabled)
             }
+            if let eg = r.egress { egressRecord(eg) }
             if r.cleanup == "leftover" {
                 let cmd = "container delete --force \(r.container); container network delete \(r.container)"
                 VStack(alignment: .leading, spacing: 4) {
@@ -569,14 +570,15 @@ struct TrialDetailPane: View {
     }
 
     /// 見本データで動かす（概要の、入れ方の下）
-    private func sampleRow(_ item: TrialListItem, _ s: TrialDetail.Evaluation.Sample, latest: TrialDetail.Run?) -> some View {
+    private func sampleRow(_ item: TrialListItem, _ s: TrialDetail.Evaluation.Sample, installCommand: String?, picker: some View, latest: TrialDetail.Run?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(tr("見本データで動かす", "Try with a sample file")).font(.ui(12, weight: .semibold))
             if s.ok, let index = s.install_index, let command = s.command {
                 Text(tr("インストールのあと、コンテナの中で実行するコマンド", "Command run in the container after installing")).font(.ui(11)).foregroundColor(.secondary)
                 Text(command).font(.ui(12, design: .monospaced)).textSelection(.enabled)
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
+                note(TrialRules.sampleEgressHint(installCommand: installCommand, chosen: vm.allowList(TrialViewModel.sampleKey(item))))
+                picker
                 Button(action: { vm.runSampleInTerminal(item, index: index) }) {
                     Label(tr("コンテナで見本を処理…", "Process a sample in container…"), systemImage: "doc.badge.gearshape")
                 }
@@ -633,7 +635,7 @@ struct TrialDetailPane: View {
     }
 
     /// 入れ方の 1 件: コマンド → 何をするか → 注意 → ボタン の順
-    private func planRow(_ item: TrialListItem, _ e: TrialDetail.Evaluation.Plan, injectionLevel: String) -> some View {
+    private func planRow(_ item: TrialListItem, _ e: TrialDetail.Evaluation.Plan, injectionLevel: String, picker: (any View)? = nil) -> some View {
         let key = "\(item.item_id)-\(e.index)"
         let runButton = TrialRules.showRunButton(runnableInSandbox: e.runnableInSandbox)
         let serveButton = TrialRules.showServeButton(runnableInSandbox: e.runnableInSandbox, command: e.command)
@@ -659,6 +661,7 @@ struct TrialDetailPane: View {
                 Text(tr("この入れ方は、窓から実行できません（隔離のイメージが無い言語です）", "This can't be run from here (no sandbox image for this language)"))
                     .font(.ui(11.5)).foregroundColor(.secondary)
             }
+            if e.canRun, let p = picker { AnyView(p) }
             if e.canRun {
                 HStack(spacing: 8) {
                     // 入力欄を開いている間は、同じような実行ボタンを 2 つ並べない
@@ -691,6 +694,67 @@ struct TrialDetailPane: View {
             }
             if let d = vm.serveDraft, d.itemId == item.item_id, d.index == e.index, serveButton {
                 serveForm(item, e, d)
+            }
+        }
+    }
+
+    /// 外向きの通信を開ける道具のボタン（押したものだけ・その実行の間だけ。初期は全部オフ。覚えない）。
+    /// 宛先は、core が返した表（唯一の根拠）をそのまま見せる。最終の承認は、端末の承認の画面で行う
+    private func egressPicker(key: String, hint: String?) -> some View {
+        let tools = vm.detail?.egress_tools ?? []
+        let chosen = vm.allowList(key)
+        return VStack(alignment: .leading, spacing: 4) {
+            if !tools.isEmpty {
+                Text(tr("外向きの通信は、指定したもの以外はすべて閉じられます", "All outbound traffic is closed except what you select")).font(.ui(11)).foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(tools) { t in
+                        let on = chosen.contains(t.name)
+                        Button(action: { vm.toggleAllow(key, t.name) }) {
+                            Label(TrialRules.egressLabel(t.name), systemImage: on ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(TrialButtonStyle(tone: on ? .primary : .secondary))
+                        .disabled(vm.isBusy)
+                        .help(tr("開ける宛先: ", "Hosts to open: ") + t.hosts.joined(separator: " / "))
+                    }
+                }
+                if let h = hint { note(h) }
+                if !chosen.isEmpty {
+                    ForEach(tools.filter { chosen.contains($0.name) }) { t in
+                        Text("\(TrialRules.egressLabel(t.name)) … \(t.hosts.joined(separator: " / "))（443 番だけ）").font(.ui(11, design: .monospaced)).textSelection(.enabled)
+                    }
+                    if chosen.contains("uvx") {
+                        Text(tr("⚠ 動かす段のコマンドそのものが uvx のときだけ、動かす間も PyPI の宛先は開けたままです（承認画面に出ます）", "⚠ Only when a command in the run phase is itself uvx do the PyPI hosts stay open while it runs (shown on the approval screen)"))
+                            .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(tr("開けたホストへは、中身が何でも届きます。見えるのはホスト名だけです。最後の承認は、端末の画面で行います。", "Anything can be sent to a host you open; only host names are visible. You give the final approval in the Terminal."))
+                        .font(.ui(11)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// 実行の通信の記録（ボタンを押した実行だけ）。拒否したホストを、その場では開けない。次の実行で、どのボタンを押せばよいかだけを案内する
+    private func egressRecord(_ eg: TrialDetail.Run.Egress) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(tr("通信の記録（押したボタン: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", "))）", "Outbound traffic (buttons pressed: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", ")))")).font(.ui(11.5, weight: .semibold))
+            if eg.entries.isEmpty { note(tr("通信はありませんでした", "There was no traffic")) }
+            ForEach(eg.entries) { e in
+                let allow = e.verdict == "allow"
+                HStack(spacing: 6) {
+                    chip(allow ? tr("許可", "Allowed") : tr("拒否", "Denied"), color: allow && e.reason == nil ? TrialTheme.success : (allow ? TrialTheme.warning : TrialTheme.danger))
+                    Text("\(e.host):\(e.port) ×\(e.count)").font(.ui(11, design: .monospaced)).textSelection(.enabled)
+                    if let r = e.reason { Text(allow ? tr("（つながらなかった: \(r)）", "(could not connect: \(r))") : "（\(r)）").font(.ui(11)).foregroundColor(.secondary) }
+                }
+            }
+            if eg.dropped > 0 {
+                note(tr("拒否の種類が多すぎて、新しい拒否 \(eg.dropped) 件は、記録していません", "Too many kinds of denials; \(eg.dropped) new denials were not recorded"))
+            }
+            if !eg.suggest.isEmpty {
+                Text(tr("拒否したホストを開けるなら、次の実行で「\(eg.suggest.map(TrialRules.egressLabel).joined(separator: "」「"))」を押してください（この実行では、開けていません）", "To open the denied hosts, press \"\(eg.suggest.map(TrialRules.egressLabel).joined(separator: "\", \""))\" on the next run (nothing was opened during this run)"))
+                    .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning).fixedSize(horizontal: false, vertical: true)
+            }
+            if !eg.uncovered.isEmpty {
+                note(tr("どのボタンにも無いホスト（この版では、開ける方法がありません）: \(eg.uncovered.joined(separator: ", "))", "Hosts no button covers (this version has no way to open them): \(eg.uncovered.joined(separator: ", "))"))
             }
         }
     }
@@ -791,28 +855,37 @@ struct TrialDetailPane: View {
     private func containerSection(_ item: TrialListItem, _ d: TrialDetail, _ ev: TrialDetail.Evaluation) -> some View {
         let primary = ev.plan.first { $0.runnableInSandbox }
         let rest = ev.plan.filter { $0.index != primary?.index }
-        return card(tr("コンテナで使えるか", "Works in a container?")) {
+        // 別物は、別の囲みにする（判定・通信の指定・入れ方の実行・見本の実行）。1 つの固まりに見えないように
+        return VStack(alignment: .leading, spacing: 12) {
+        card(tr("コンテナで使えるか", "Works in a container?")) {
             verdict(tr("入る", "Installs"), TrialOverview.installs(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("まだ試していません", "Not tried yet"))
             // サーバー起動のボタンが 1 つも出ないときは、案内しない
             verdict(tr("動く", "Runs"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : ev.plan.contains(where: { TrialRules.showServeButton(runnableInSandbox: $0.runnableInSandbox, command: $0.command) }) ? tr("まだ確かめていません（サーバーは「コンテナでサーバー起動…」で確かめられます）", "Not verified yet (servers can be checked with \"Start server in container…\")") : tr("確かめていません（入れ方が、入れるだけのコマンドのため）", "Not verified (the install options only install)"))
-            if let e = primary {
-                Divider()
-                planRow(item, e, injectionLevel: ev.injection.level)
-                Text(tr("使い捨てのコンテナの中で実行します。この Mac には入りません。終わるとコンテナは消えます。", "Runs in a throwaway container. Nothing is installed on this Mac. The container is deleted afterwards."))
-                    .font(.ui(11.5)).foregroundColor(.secondary)
-                Label(tr("コンテナの外向き通信は切ります（今の版では、インストールも失敗します）。この Mac が公開しているサービスには届くことがあります", "Outbound traffic from the container is cut (installs fail in this version). Services this Mac exposes on all interfaces may still be reachable"), systemImage: "network")
-                    .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning)
-            }
-            if let s = ev.sample, primary != nil {
-                Divider()
-                sampleRow(item, s, latest: TrialRules.latestSampleRun(d.runList))
-            }
             if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
-            if !rest.isEmpty {
+        }
+        if let e = primary {
+            card(tr("入れ方を実行する", "Run the install"), outlined: true) {
+                planRow(item, e, injectionLevel: ev.injection.level, picker: egressPicker(key: TrialViewModel.planKey(item), hint: TrialRules.planEgressHint(command: e.command)))
+                Text(tr("使い捨てのコンテナの中で実行します。この Mac には入りません。終わるとコンテナは削除されます。", "Runs in a throwaway container. Nothing is installed on this Mac. The container is deleted afterwards."))
+                    .font(.ui(11.5)).foregroundColor(.secondary)
+                if !rest.isEmpty {
+                    disclosure("\(item.item_id)-plans", tr("ほかの入れ方（\(rest.count) 件）", "Other ways to install (\(rest.count))")) {
+                        ForEach(rest) { e in planRow(item, e, injectionLevel: ev.injection.level) }
+                    }
+                }
+            }
+            if let s = ev.sample {
+                card(tr("見本データで動かす", "Try with a sample file"), outlined: true) {
+                    sampleRow(item, s, installCommand: ev.plan.first(where: { $0.index == s.install_index })?.command, picker: egressPicker(key: TrialViewModel.sampleKey(item), hint: nil), latest: TrialRules.latestSampleRun(d.runList))
+                }
+            }
+        } else if !rest.isEmpty {
+            card(tr("入れ方", "Install"), outlined: true) {
                 disclosure("\(item.item_id)-plans", tr("ほかの入れ方（\(rest.count) 件）", "Other ways to install (\(rest.count))")) {
                     ForEach(rest) { e in planRow(item, e, injectionLevel: ev.injection.level) }
                 }
             }
+        }
         }
     }
 
@@ -916,7 +989,7 @@ struct TrialDetailPane: View {
             .buttonStyle(.plain)
     }
 
-    private func card<C: View>(_ title: String, @ViewBuilder _ body: () -> C) -> some View {
+    private func card<C: View>(_ title: String, outlined: Bool = false, @ViewBuilder _ body: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title).font(.ui(14, weight: .semibold))
             body()
@@ -924,6 +997,7 @@ struct TrialDetailPane: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: TrialTheme.radiusLarge, style: .continuous).fill(TrialTheme.panelSurface))
+        .overlay(RoundedRectangle(cornerRadius: TrialTheme.radiusLarge, style: .continuous).strokeBorder(outlined ? TrialTheme.controlBorder : Color.clear, lineWidth: 1))
     }
 
     private func disclosure<C: View>(_ key: String, _ title: String, @ViewBuilder _ body: () -> C) -> some View {

@@ -260,15 +260,24 @@ fn safe_name(s: &str) -> String {
 /// 作業フォルダ（コンテナが書いた場所。**信用しない**）から、安全なものだけを結果フォルダへ写す。
 /// リンクは辿らない。写したファイルは、実行権限なし。**コンテナが消えたあとに呼ぶ**（書き換えと競合しないように）
 pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, Vec<String>)> {
+    collect_results_detail(work, results).map(|(files, skipped, _)| (files, skipped))
+}
+
+/// `collect_results` に加えて、**読めなかったもの**（権限・読み取りの失敗）の名前も返す（`skipped` にも、理由つきで入っている）。
+/// 読めなかったものがあるときは、作業フォルダを消すと取り出せなくなるので、呼び出し側は、消さずに残す
+pub fn collect_results_detail(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, Vec<String>, Vec<String>)> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let (mut files, mut skipped) = (Vec::new(), Vec::new());
+    let (mut files, mut skipped, mut lost) = (Vec::new(), Vec::new(), Vec::<String>::new());
     let mut todo = vec![(work.to_path_buf(), String::new(), 0usize)];
     // コンテナの中のプログラムが、読めない権限のファイルやフォルダを作ることがある。そのときは、そのものだけを飛ばして、
     // 名前と理由を残す（全体を止めると、すでに写したファイルの一覧も捨てることになる）。作業フォルダ自体が読めないときだけ、失敗にする
-    let unreadable = |skipped: &mut Vec<String>, shown: &str, e: &std::io::Error| {
+    let unreadable = |skipped: &mut Vec<String>, lost: &mut Vec<String>, shown: &str, e: &std::io::Error| {
         if skipped.len() < MAX_FILES {
             skipped.push(crate::tf!("{}（読めませんでした: {}）", "{} (could not be read: {})", shown, e));
+        }
+        if lost.len() < MAX_FILES {
+            lost.push(shown.to_string());
         }
     };
     while let Some((dir, prefix, depth)) = todo.pop() {
@@ -276,7 +285,7 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
         let mut entries = match listed {
             Ok(v) => v,
             Err(e) if depth > 0 => {
-                unreadable(&mut skipped, prefix.trim_end_matches('_'), &e);
+                unreadable(&mut skipped, &mut lost, prefix.trim_end_matches('_'), &e);
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -287,7 +296,7 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
             let meta = match std::fs::symlink_metadata(e.path()) {
                 Ok(m) => m,
                 Err(err) => {
-                    unreadable(&mut skipped, &shown, &err);
+                    unreadable(&mut skipped, &mut lost, &shown, &err);
                     continue;
                 }
             };
@@ -305,7 +314,7 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
             let data = match std::fs::read(e.path()) {
                 Ok(d) => d,
                 Err(err) => {
-                    unreadable(&mut skipped, &shown, &err);
+                    unreadable(&mut skipped, &mut lost, &shown, &err);
                     continue;
                 }
             };
@@ -320,7 +329,7 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
             files.push(ResultFile { name, bytes: data.len() as u64 });
         }
     }
-    Ok((files, skipped))
+    Ok((files, skipped, lost))
 }
 
 /// テキストの結果の先頭（窓と端末に出す）。普通のファイルだけを読む

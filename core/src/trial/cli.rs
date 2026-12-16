@@ -10,6 +10,7 @@ use super::github::{fetch_repo, CurlGet, HttpGet, Limits};
 use super::apple_container::AppleContainer;
 use super::isolation::Isolation;
 use super::plan::{plan_evaluation, Status};
+use super::egress::Tool;
 use super::run::{execute, execute_with, pick_host_port, prepare, sanitize_for_terminal, Limits as RunLimits, RunReport, ServeHooks, ServeOpts, StopReason};
 use super::url::parse_github_url;
 use anyhow::{anyhow, bail, Context, Result};
@@ -128,6 +129,9 @@ pub enum TryCmd {
         /// Process a bundled sample file with the README's usage example / 見本のファイルを、README の使用例で処理する
         #[arg(long, conflicts_with = "serve")]
         sample: bool,
+        /// Open outbound traffic for these tools only, for this run only: uvx, pip, npm, github (comma separated) / 外向きの通信を、この道具の宛先だけ、この実行の間だけ開ける（uvx・pip・npm・github。カンマ区切り）。付けなければ、指定なしで、外向きはすべて閉じられる
+        #[arg(long, value_delimiter = ',', value_parser = parse_tool)]
+        allow: Vec<Tool>,
         /// container executable / 呼ぶ container の実行ファイル
         #[arg(long, default_value = "container")]
         container: String,
@@ -208,6 +212,9 @@ pub enum TryCmd {
         /// Process a bundled sample file / 見本の実行にする（`mrtrial run --sample` と同じ）
         #[arg(long, conflicts_with = "serve")]
         sample: bool,
+        /// Open outbound traffic for these tools (`mrtrial run --allow` と同じ)
+        #[arg(long, value_delimiter = ',', value_parser = parse_tool)]
+        allow: Vec<Tool>,
         /// Server mode: container port / サーバー型にする（`mrtrial run --serve` と同じ）。コンテナ側のポート
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         serve: Option<u16>,
@@ -269,7 +276,7 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             }
             Ok(())
         }
-        TryCmd::Run { item_id, pick, sample, container, cpus, memory_mb, timeout_secs, total_secs, serve, serve_args } => {
+        TryCmd::Run { item_id, pick, sample, allow, container, cpus, memory_mb, timeout_secs, total_secs, serve, serve_args } => {
             let mut limits = RunLimits::default();
             if let Some(t) = timeout_secs {
                 limits.per_command = std::time::Duration::from_secs(t);
@@ -304,25 +311,33 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
                 Ok(ok)
             };
             let extra: Vec<String> = serve_args.as_deref().unwrap_or("").split_whitespace().map(|s| s.to_string()).collect();
-            let report = tokio::task::spawn_blocking(move || match serve {
-                None if sample => {
-                    let report = cmd_run_sample(&db, item_id, &pick, &ac, &limits, &confirm)?;
-                    if let Some(id) = report.run_id {
-                        print!("{}", render_sample_result(&db, id)?);
+            let (report, egress_text) = tokio::task::spawn_blocking(move || -> Result<(RunReport, String)> {
+                let report = match serve {
+                    None if sample => {
+                        let report = cmd_run_sample(&db, item_id, &pick, &allow, &ac, &limits, &confirm)?;
+                        if let Some(id) = report.run_id {
+                            print!("{}", render_sample_result(&db, id)?);
+                        }
+                        report
                     }
-                    Ok(report)
-                }
-                None => cmd_run(&db, item_id, &pick, &ac, &limits, &confirm),
-                Some(cp) => {
-                    let probe = |port: u16| http_probe(port);
-                    let hold = |url: &str, log: &str, alive: &dyn Fn() -> bool, max: std::time::Duration| tty_hold(url, log, alive, max, &serve_flag);
-                    let hooks = ServeHooks { probe: &probe, hold: &hold };
-                    cmd_run_serve(&db, item_id, &pick, cp, &extra, &ac, &limits, &confirm, &hooks)
-                }
+                    None => cmd_run(&db, item_id, &pick, &allow, &ac, &limits, &confirm)?,
+                    Some(cp) => {
+                        let probe = |port: u16| http_probe(port);
+                        let hold = |url: &str, log: &str, alive: &dyn Fn() -> bool, max: std::time::Duration| tty_hold(url, log, alive, max, &serve_flag);
+                        let hooks = ServeHooks { probe: &probe, hold: &hold };
+                        cmd_run_serve(&db, item_id, &pick, &allow, cp, &extra, &ac, &limits, &confirm, &hooks)?
+                    }
+                };
+                let text = match report.run_id {
+                    Some(id) => render_egress(&db, id)?,
+                    None => String::new(),
+                };
+                Ok((report, text))
             })
             .await
                 .map_err(|e| anyhow!("{}", crate::tf!("実行の処理が異常終了しました: {}", "The run ended abnormally: {}", e)))??;
             println!("{}", report.summary());
+            print!("{}", egress_text);
             match (report.status.as_str(), report.run_id) {
                 ("ok", Some(id)) => println!("{}", crate::tf!("記録: 実行 {}（`runs` / `run_commands`）", "Record: run {} (`runs` / `run_commands`)", id)),
                 ("declined", _) => {}
@@ -367,13 +382,14 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             print!("{}", render_preview_json(http, &repo)?);
             Ok(())
         }
-        TryCmd::LaunchScript { item_id, pick, sample, serve, serve_args } => {
+        TryCmd::LaunchScript { item_id, pick, sample, allow, serve, serve_args } => {
             let ls = serve.map(|port| LaunchServe { port, args: serve_args.unwrap_or_default() });
             let script = if sample {
                 cmd_launch_sample_script(&db, &path, args.db.is_some(), item_id, &pick)?
             } else {
                 cmd_launch_script(&db, &path, args.db.is_some(), item_id, &pick, ls.as_ref())?
             };
+            add_allow_to_script(&script, item_id, &pick, &allow)?;
             println!("{}", script.display());
             Ok(())
         }
@@ -396,6 +412,116 @@ fn tty_confirm_strict(message: &str) -> Result<bool> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+
+/// `--allow` の値（uvx・pip・npm・github）。ほかの名前は、受け付けない
+fn parse_tool(s: &str) -> std::result::Result<Tool, String> {
+    Tool::parse(s).ok_or_else(|| crate::tf!("`{}` は、開けられる道具ではありません（{}）", "`{}` is not a tool that can be opened ({})", s, Tool::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" / ")))
+}
+
+/// 端末で開く起動用のファイルの `mrtrial run …` に、`--allow` を足す（`--pick` の直後。見本の `--sample` は、そのあと）。
+/// 道具の名前は、決まった名前だけなので、シェルに渡して安全
+fn add_allow_to_script(script: &std::path::Path, item_id: i64, picks: &[usize], allow: &[Tool]) -> Result<()> {
+    if allow.is_empty() {
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(script)?;
+    let run = format!(" run {} --pick {}", item_id, picks.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    if body.matches(&run).count() != 1 {
+        bail!("{}", crate::tr!("起動用のファイルに、`--allow` を足せませんでした（実行の行が見つかりません）", "Could not add `--allow` to the launch file (the run line was not found)"));
+    }
+    let flag = format!("{} --allow {}", run, allow.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(","));
+    std::fs::write(script, body.replacen(&run, &flag, 1))?;
+    Ok(())
+}
+
+/// 実行後に出す、外向きの通信の記録。ボタンを押さなかった実行は、何も出さない（外へ出る道が、なかったので）。
+/// 拒否したホストのうち、まだ押していないボタンの宛先に当たるものは、次の実行で足す `--allow` を案内する（その場では、開けない）
+pub fn render_egress(db: &TryDb, run_id: i64) -> Result<String> {
+    let Some(v) = egress_view(db, run_id)? else { return Ok(String::new()) };
+    let rec = &v.record;
+    let mut out = crate::tf!("通信の記録（押したボタン: {}）\n", "Outbound traffic (buttons pressed: {})\n", rec.tools.join(", "));
+    if rec.entries.is_empty() {
+        out.push_str(crate::tr!("  通信はありませんでした\n", "  There was no traffic\n"));
+    }
+    for e in &rec.entries {
+        let host = sanitize_for_terminal(&e.host);
+        let n = e.count;
+        match (e.verdict.as_str(), &e.reason) {
+            ("allow", None) => out.push_str(&crate::tf!("  許可  {}:{} ×{}\n", "  allowed  {}:{} x{}\n", host, e.port, n)),
+            ("allow", Some(r)) => out.push_str(&crate::tf!("  許可  {}:{} ×{}（つながらなかった: {}）\n", "  allowed  {}:{} x{} (could not connect: {})\n", host, e.port, n, sanitize_for_terminal(r))),
+            (_, r) => out.push_str(&crate::tf!("  拒否  {}:{} ×{}（{}）\n", "  denied   {}:{} x{} ({})\n", host, e.port, n, sanitize_for_terminal(r.as_deref().unwrap_or("-")))),
+        }
+    }
+    if rec.dropped > 0 {
+        out.push_str(&crate::tf!("  ※ 拒否の種類が多すぎて、新しい拒否 {} 件は、記録していません\n", "  * Too many kinds of denials; {} new denials were not recorded\n", rec.dropped));
+    }
+    if !v.suggest.is_empty() {
+        let mut all: Vec<&str> = rec.tools.iter().map(|s| s.as_str()).collect();
+        all.extend(v.suggest.iter().map(|t| t.as_str()));
+        out.push_str(&crate::tf!("  開けるなら、次の実行で足してください（この実行では、開けていません）: --allow {}\n", "  To open them, add this on the next run (nothing was opened during this run): --allow {}\n", all.join(",")));
+    }
+    if !v.uncovered.is_empty() {
+        let others: Vec<String> = v.uncovered.iter().map(|h| sanitize_for_terminal(h)).collect();
+        out.push_str(&crate::tf!("  どのボタンにも無いホスト（この版では、開ける方法がありません）: {}\n", "  Hosts no button covers (this version has no way to open them): {}\n", others.join(", ")));
+    }
+    Ok(out)
+}
+
+/// 通信の記録と、拒否したホストの案内（端末の表示と、窓の JSON が、同じものを使う）
+pub struct EgressView {
+    pub record: super::db::EgressRecord,
+    /// 次の実行で足すと、拒否したホストを開けられる道具（押していないものだけ）
+    pub suggest: Vec<Tool>,
+    /// どのボタンにも無い、拒否したホスト
+    pub uncovered: Vec<String>,
+}
+
+pub fn egress_view(db: &TryDb, run_id: i64) -> Result<Option<EgressView>> {
+    let Some(record) = db.run_egress(run_id)? else { return Ok(None) };
+    // 拒否したホストのうち、まだ押していないボタンの宛先。**押した道具が開けている宛先は、案内しない**
+    // （動かす段で閉じたあとの拒否は、意図どおり。そこで別の道具を勧めると、他人のコードが走る間も道が開いてしまう）。
+    // PyPI の宛先は、uvx と pip のどちらにもあるので、実行したコマンドが uvx のときだけ uvx を、それ以外は pip を勧める
+    let used_uvx = db.list_run_commands(run_id)?.iter().any(|c| matches!(c.argv.as_slice(), [a, ..] if a == "uvx") || matches!(c.argv.as_slice(), [a, b, c, ..] if a == "uv" && b == "tool" && c == "run"));
+    let pressed = |t: Tool| record.tools.iter().any(|x| x == t.as_str());
+    let mut suggest: Vec<Tool> = Vec::new();
+    for e in record.entries.iter().filter(|e| e.verdict == "deny") {
+        let owners: Vec<Tool> = Tool::ALL.into_iter().filter(|t| t.hosts().contains(&e.host.as_str())).collect();
+        if owners.is_empty() || owners.iter().any(|t| pressed(*t)) {
+            continue;
+        }
+        let pick = if owners.contains(&Tool::Uvx) && owners.contains(&Tool::Pip) { if used_uvx { Tool::Uvx } else { Tool::Pip } } else { owners[0] };
+        if !suggest.contains(&pick) {
+            suggest.push(pick);
+        }
+    }
+    let mut uncovered: Vec<String> = Vec::new();
+    for e in record.entries.iter().filter(|e| e.verdict == "deny" && e.host.contains('.') && !Tool::ALL.iter().any(|t| t.hosts().contains(&e.host.as_str()))) {
+        if !uncovered.contains(&e.host) {
+            uncovered.push(e.host.clone());
+        }
+    }
+    Ok(Some(EgressView { record, suggest, uncovered }))
+}
+
+/// 窓が読む JSON の、実行ごとの通信の記録（ボタンを押さなかった実行は null）
+fn egress_json(db: &TryDb, run_id: i64) -> Result<serde_json::Value> {
+    let Some(v) = egress_view(db, run_id)? else { return Ok(serde_json::Value::Null) };
+    Ok(serde_json::json!({
+        "tools": v.record.tools,
+        "dropped": v.record.dropped,
+        "entries": v.record.entries.iter().map(|e| serde_json::json!({
+            "verdict": e.verdict, "host": shown(&e.host), "port": e.port, "count": e.count, "reason": e.reason.as_deref().map(shown),
+        })).collect::<Vec<_>>(),
+        "suggest": v.suggest.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        "uncovered": v.uncovered.iter().map(|h| shown(h)).collect::<Vec<_>>(),
+    }))
+}
+
+/// 窓が読む JSON の、開けられる道具の表（宛先は、core の表が唯一の根拠。窓に、二重に持たせない）
+fn egress_tools_json() -> serde_json::Value {
+    serde_json::json!(Tool::ALL.iter().map(|t| serde_json::json!({"name": t.as_str(), "hosts": t.hosts()})).collect::<Vec<_>>())
 }
 
 /// 保存済みの評価から、選んだ入れ方を確定して、承認 → 隔離で実行する。承認の方法は、呼び出し側が渡す。
@@ -553,6 +679,14 @@ fn prepare_for_item(db: &TryDb, item_id: i64, picks: &[usize]) -> Result<crate::
 
 /// 見本の実行の準備。`picks` は、見本の実行に使うインストールの候補 1 つ
 fn prepare_sample(db: &TryDb, item_id: i64, picks: &[usize]) -> Result<crate::trial::run::Prepared> {
+    let (sp, root) = sample_plan_and_root(db, item_id)?;
+    if picks != [sp.install_index] {
+        bail!("{}", crate::tf!("見本の実行で使う入れ方は、番号 {} です", "The sample run installs with entry number {}", sp.install_index));
+    }
+    Ok(prepare_for_item(db, item_id, picks)?.with_sample(&sp, root))
+}
+
+fn sample_plan_and_root(db: &TryDb, item_id: i64) -> Result<(super::sample::SamplePlan, PathBuf)> {
     let ip = plan_for_item(db, item_id)?;
     let latest = db.latest_fetch(item_id)?;
     let (fetch, _) = fetch_used_for_report(db, &latest, &Some(ip.row.clone()))?;
@@ -561,16 +695,13 @@ fn prepare_sample(db: &TryDb, item_id: i64, picks: &[usize]) -> Result<crate::tr
         None => vec![],
     };
     let sp = super::sample::sample_plan(&ip.ev, ip.row.schema_version, &files, &ip.plan).map_err(|why| anyhow!("{}", crate::tf!("見本では試せません: {}", "Can't try with a sample: {}", why)))?;
-    if picks != [sp.install_index] {
-        bail!("{}", crate::tf!("見本の実行で使う入れ方は、番号 {} です", "The sample run installs with entry number {}", sp.install_index));
-    }
     let db_path = db.file_path().ok_or_else(|| anyhow!("{}", crate::tr!("記録の置き場が分かりません", "Could not tell where the records are")))?;
     let root = std::path::absolute(&db_path)?.with_file_name("sample-runs");
-    Ok(prepare_for_item(db, item_id, picks)?.with_sample(&sp, root))
+    Ok((sp, root))
 }
 
-pub fn cmd_run_sample(db: &TryDb, item_id: i64, picks: &[usize], iso: &dyn Isolation, limits: &RunLimits, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<RunReport> {
-    let prepared = prepare_sample(db, item_id, picks)?;
+pub fn cmd_run_sample(db: &TryDb, item_id: i64, picks: &[usize], allow: &[Tool], iso: &dyn Isolation, limits: &RunLimits, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<RunReport> {
+    let prepared = prepare_sample(db, item_id, picks)?.with_egress(allow);
     execute(db, iso, &prepared, limits, confirm)
 }
 
@@ -614,6 +745,7 @@ pub fn cmd_run_serve(
     db: &TryDb,
     item_id: i64,
     picks: &[usize],
+    allow: &[Tool],
     container_port: u16,
     extra: &[String],
     iso: &dyn Isolation,
@@ -622,7 +754,7 @@ pub fn cmd_run_serve(
     hooks: &ServeHooks,
 ) -> Result<RunReport> {
     let host_port = pick_host_port(container_port)?;
-    let prepared = prepare_for_item(db, item_id, picks)?.with_serve(ServeOpts { host_port, container_port }, extra)?;
+    let prepared = prepare_for_item(db, item_id, picks)?.with_serve(ServeOpts { host_port, container_port }, extra)?.with_egress(allow);
     execute_with(db, iso, &prepared, limits, confirm, Some(hooks))
 }
 
@@ -630,11 +762,12 @@ pub fn cmd_run(
     db: &TryDb,
     item_id: i64,
     picks: &[usize],
+    allow: &[Tool],
     iso: &dyn Isolation,
     limits: &RunLimits,
     confirm: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<RunReport> {
-    let prepared = prepare_for_item(db, item_id, picks)?;
+    let prepared = prepare_for_item(db, item_id, picks)?.with_egress(allow);
     execute(db, iso, &prepared, limits, confirm)
 }
 
@@ -1435,6 +1568,7 @@ fn runs_json(db: &TryDb, item_id: i64) -> Result<Vec<serde_json::Value>> {
         });
         out.push(serde_json::json!({
             "sample": sample,
+            "egress": egress_json(db, r.id)?,
             "id": r.id, "status": r.status, "mode": r.mode, "image": r.image, "container": r.container,
             "started_at": r.started_at, "finished_at": r.finished_at, "cleanup": r.cleanup,
             "error": r.error.as_deref().map(shown), "published_port": r.published_port, "ready_ms": r.ready_ms,
@@ -1521,6 +1655,7 @@ pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
         "fetch": fetch_json, "refetched_after_evaluation": refetched,
         "evaluation": evaluation, "problem": problem, "last_error": last_error, "history": history,
         "runs": runs,
+        "egress_tools": egress_tools_json(),
         "serve_hints": serve_hints,
         "readmes": readmes_json(&files),
         "translations": translations_json(db, item.id)?,
@@ -2484,7 +2619,7 @@ mod tests {
             st.script = [FakeIsolation::ok(""), FakeIsolation::exit(1, "no module"), FakeIsolation::ok("usage"), FakeIsolation::ok("")].into();
         }
         let asked = std::cell::RefCell::new(String::new());
-        let report = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|t: &str| { *asked.borrow_mut() = t.to_string(); Ok(true) }).unwrap();
+        let report = cmd_run_sample(&db, item, &[0], &[], &iso, &RunLimits::default(), &|t: &str| { *asked.borrow_mut() = t.to_string(); Ok(true) }).unwrap();
         assert_eq!((report.status.as_str(), report.executed), ("ok", 4), "確認の失敗では止まらない: {:?}", report.error);
         assert!(asked.borrow().contains("conv /trial/in/sample.pdf -o /trial/out/result.md"), "{}", asked.borrow());
         assert!(asked.borrow().contains("sample.pdf"));
@@ -2500,7 +2635,7 @@ mod tests {
         assert_eq!(d["runs"][0]["sample"]["files"][0]["preview"], "# done");
 
         // 番号違いは実行しない
-        assert!(cmd_run_sample(&db, item, &[1], &iso, &RunLimits::default(), &|_| panic!()).is_err());
+        assert!(cmd_run_sample(&db, item, &[1], &[], &iso, &RunLimits::default(), &|_| panic!()).is_err());
         // 端末を開くファイルにも --sample が入る
         let script = cmd_launch_sample_script(&db, &path, true, item, &[0]).unwrap();
         assert!(std::fs::read_to_string(&script).unwrap().contains(" --pick 0 --sample\n"));
@@ -2546,7 +2681,7 @@ mod tests {
             st.leak_on_delete = true;
         }
         let limits = RunLimits { cleanup_retry_wait: std::time::Duration::from_millis(1), ..RunLimits::default() };
-        let report = cmd_run_sample(&db, item, &[0], &iso, &limits, &|_| Ok(true)).unwrap();
+        let report = cmd_run_sample(&db, item, &[0], &[], &iso, &limits, &|_| Ok(true)).unwrap();
         assert_eq!((report.status.as_str(), report.cleanup.as_str()), ("failed", "leftover"));
         let rec = record_of(&db, report.run_id.unwrap());
         assert!(rec.files.is_empty() && rec.copy_error.is_some(), "{rec:?}");
@@ -2563,7 +2698,7 @@ mod tests {
         let (db, item, path) = sample_item("nofolder");
         std::fs::write(path.with_file_name("sample-runs"), "ふつうのファイル").unwrap();
         let iso = FakeIsolation::new();
-        let err = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap_err();
+        let err = cmd_run_sample(&db, item, &[0], &[], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap_err();
         assert!(format!("{err:#}").contains("見本のフォルダを作れませんでした") || format!("{err:#}").contains("Could not create the sample folders"), "{err:#}");
         let runs = db.list_runs(item).unwrap();
         assert_eq!(runs.len(), 1, "実行の記録は、1 つだけ作られる");
@@ -2572,6 +2707,375 @@ mod tests {
         assert!(r.finished_at.is_some() && r.error.is_some(), "{r:?}");
         let calls = iso.state.lock().unwrap().calls.clone();
         assert!(!calls.iter().any(|c| c.starts_with("network-create") || c.starts_with("create")), "コンテナもネットワークも作らない: {calls:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 見本の実行の段: インストールの段だけ、環境変数を渡して中継を開ける。動かす段（確認と使用例）は、環境変数を渡さず、
+    /// 中継の許可も空にする（動かす段から、中継のアドレスへつないでも、許可していた名前が拒否され、記録に残る）。
+    /// **`uvx` を押しても、動かす段に `uvx` のコマンドが無ければ（pip で入れて直接動かす見本）、閉じる**
+    #[test]
+    fn the_way_out_is_closed_for_the_run_phase_of_a_sample_run_even_when_uvx_is_pressed() {
+        use super::super::egress::Tool;
+        use super::super::isolation::fake::FakeIsolation;
+        use std::io::{Read, Write};
+        let run = |tools: &[Tool], tag: &str| {
+            let (db, item, path) = sample_item(tag);
+            let iso = FakeIsolation::new();
+            let seen: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> = Default::default();
+            let (seen2, closed_replies) = (seen.clone(), std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new())));
+            let replies = closed_replies.clone();
+            iso.state.lock().unwrap().on_exec = Some(std::sync::Arc::new(move |addr| {
+                if let Some(a) = addr {
+                    *seen2.lock().unwrap() = Some(a);
+                    return;
+                }
+                // 環境変数が無い段: コンテナの中のコードが、アドレスを自分で探して、直接つないだつもり
+                let Some(a) = *seen2.lock().unwrap() else { return };
+                let mut s = std::net::TcpStream::connect(a).unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                s.write_all(b"CONNECT pypi.org:443 HTTP/1.1\r\n\r\n").unwrap();
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                replies.lock().unwrap().push(String::from_utf8_lossy(&b).lines().next().unwrap_or("").to_string());
+            }));
+            let prepared = prepare_sample(&db, item, &[0]).unwrap().with_egress(tools);
+            let report = execute(&db, &iso, &prepared, &RunLimits::default(), &|_| Ok(true)).unwrap();
+            let proxies = iso.state.lock().unwrap().exec_proxies.iter().map(|p| p.is_some()).collect::<Vec<_>>();
+            let rec = db.run_egress(report.run_id.unwrap()).unwrap();
+            let replies = closed_replies.lock().unwrap().clone();
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            (report.status, proxies, rec, replies)
+        };
+        // pip だけ: インストール（1 つ目）だけ渡し、確認 2 つと使用例では渡さない。許可は空で、拒否が 3 回残る
+        let (status, proxies, rec, replies) = run(&[Tool::Pip], "phase_pip");
+        assert_eq!(status, "ok");
+        assert_eq!(proxies, [true, false, false, false]);
+        assert_eq!(replies, ["HTTP/1.1 403 Forbidden"; 3]);
+        let rec = rec.unwrap();
+        let e = rec.entries.iter().find(|e| e.host == "pypi.org").expect("動かす段の試みが、記録に残る");
+        assert_eq!((e.verdict.as_str(), e.count), ("deny", 3));
+        // uvx も押した（見本は pip で入れて、conv を直接動かす。uvx は使わない）: pip だけのときと同じく、動かす段は閉じる
+        let (status, proxies, rec, replies) = run(&[Tool::Pip, Tool::Uvx], "phase_uvx");
+        assert_eq!(status, "ok");
+        assert_eq!(proxies, [true, false, false, false], "uvx を押しただけでは、動かす段に環境変数を渡さない");
+        assert_eq!(replies, ["HTTP/1.1 403 Forbidden"; 3]);
+        let e = rec.unwrap().entries.into_iter().find(|e| e.host == "pypi.org" && e.verdict == "deny").expect("動かす段の試みが、拒否として残る");
+        assert_eq!(e.count, 3);
+    }
+
+    /// 窓が実際に呼ぶ入口（`launch-script … --allow pip`）を、コマンドの分岐ごと通す。
+    /// 分岐から `add_allow_to_script` の呼び出しが消えると、窓で押した道具が効かず、インストールが失敗する
+    #[tokio::test]
+    async fn the_launch_script_entry_point_writes_the_pressed_tools_into_the_file() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(subcommand)]
+            c: TryCmd,
+        }
+        let (db, item, path) = sample_item("entry_allow");
+        drop(db);
+        let launch_dir = path.parent().unwrap().join("launch");
+        let newest = || {
+            let mut v: Vec<_> = std::fs::read_dir(&launch_dir).unwrap().map(|e| e.unwrap().path()).collect();
+            v.sort_by_key(|p| std::fs::metadata(p).unwrap().modified().unwrap());
+            std::fs::read_to_string(v.last().expect("起動用ファイルができている")).unwrap()
+        };
+        let id = item.to_string();
+        for (argv, want, absent) in [
+            (vec!["x", "launch-script", id.as_str(), "--pick", "0", "--allow", "pip"], "--pick 0 --allow pip", ""),
+            (vec!["x", "launch-script", id.as_str(), "--pick", "0", "--allow", "pip,npm", "--sample"], "--allow pip,npm --sample", ""),
+            (vec!["x", "launch-script", id.as_str(), "--pick", "0"], "--pick 0", "--allow"),
+        ] {
+            let cmd = W::try_parse_from(argv.clone()).unwrap().c;
+            let (http, _) = fake_repo();
+            run_with(TryArgs { db: Some(path.clone()), cmd }, &http).await.unwrap();
+            let body = newest();
+            assert!(body.contains(want), "{argv:?}\n{body}");
+            if !absent.is_empty() {
+                assert!(!body.contains(absent), "付けないときは、--allow を足さない\n{body}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// サーバー起動の入口（`cmd_run_serve`）に渡した指定が、承認の文と、実行の中継に届く。
+    /// 入口で指定が落ちると、許可したはずの通信がすべて失敗する（準備の内容へ直接足すテストでは、気づけない）
+    #[test]
+    fn the_serve_entry_point_passes_the_pressed_tools_to_the_approval_and_the_proxy() {
+        use super::super::isolation::fake::FakeIsolation;
+        use super::super::run::StopReason;
+        let (db, item, path) = sample_item("serve_entry");
+        let iso = FakeIsolation::new();
+        let probe = |_: u16| true;
+        let hold = |_: &str, _: &str, _: &dyn Fn() -> bool, _: std::time::Duration| StopReason::User;
+        let hooks = ServeHooks { probe: &probe, hold: &hold };
+        let run = |allow: &[Tool]| {
+            let seen: std::cell::RefCell<String> = Default::default();
+            let confirm = |t: &str| -> Result<bool> { *seen.borrow_mut() = t.to_string(); Ok(true) };
+            cmd_run_serve(&db, item, &[0], allow, 8000, &[], &iso, &RunLimits::default(), &confirm, &hooks).unwrap();
+            let text = seen.borrow().clone();
+            text
+        };
+        let text = run(&[Tool::Pip]);
+        assert!(text.contains("中継の宛先") && text.contains("pip … pypi.org / files.pythonhosted.org"), "{text}");
+        {
+            let st = iso.state.lock().unwrap();
+            assert!(st.exec_proxies.iter().chain(st.background_proxies.iter()).any(|p| p.is_some()), "exec か、サーバーの起動に、中継の宛先が渡る: {:?} {:?}", st.exec_proxies, st.background_proxies);
+        }
+        iso.state.lock().unwrap().exec_proxies.clear();
+        iso.state.lock().unwrap().background_proxies.clear();
+        let text = run(&[]);
+        {
+            let st = iso.state.lock().unwrap();
+            assert!(st.exec_proxies.iter().chain(st.background_proxies.iter()).all(|p| p.is_none()), "指定なしでは、宛先を渡さない");
+        }
+        assert!(!text.contains("中継の宛先") && text.contains("指定したもの以外はすべて閉じられます"), "指定しなければ、中継は出ない\n{text}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 入れるコマンドが 2 つの見本の実行: 閉じるのは、2 つ目のインストールが終わってから（1 つ目の直後ではない）。
+    /// 中継の宛先は最初の 2 回だけ渡り、承認の画面に「コマンド 1〜2」と「3 以降」が出る
+    #[test]
+    fn with_two_install_commands_the_way_out_stays_open_until_both_have_run() {
+        use super::super::egress::Tool;
+        use super::super::isolation::fake::FakeIsolation;
+        let (db, item, path) = sample_item("two_installs");
+        let (sp, root) = sample_plan_and_root(&db, item).unwrap();
+        let mut p = prepare_for_item(&db, item, &[0]).unwrap();
+        p.commands.push(["pip", "install", "other"].iter().map(|s| s.to_string()).collect());
+        p.displays.push("pip install other".into());
+        p.cautions.push(vec![]);
+        let p = p.with_sample(&sp, root).with_egress(&[Tool::Pip]);
+        assert_eq!(p.sample.as_ref().unwrap().checks.start, 2, "動かす段の始まりは、インストールの数");
+        assert_eq!(p.commands.len(), 5);
+        let iso = FakeIsolation::new();
+        let shown: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+        let s2 = shown.clone();
+        let report = execute(&db, &iso, &p, &RunLimits::default(), &move |t| { *s2.lock().unwrap() = t.to_string(); Ok(true) }).unwrap();
+        assert_eq!(report.status, "ok", "{:?}", report.error);
+        let proxies = iso.state.lock().unwrap().exec_proxies.iter().map(|x| x.is_some()).collect::<Vec<_>>();
+        assert_eq!(proxies, [true, true, false, false, false], "インストール 2 つだけ、宛先が渡る");
+        let text = shown.lock().unwrap().clone();
+        assert!(text.contains("インストールの段（コマンド 1〜2）だけ開け、動かす段（コマンド 3 以降）は、閉じます"), "{text}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 動かす段に **本当に** `uvx` のコマンドがあるときだけ、PyPI の 2 ホストが開いたままになる。
+    /// `uvx` を npm・GitHub と一緒に押しても、動かす段（2 つ目以降の exec）で npm・GitHub へは拒否される。
+    /// PyPI が開いていることは、`pypi.org:22` の拒否の理由が「許可リストにない」ではなく、ポートの制限になることで確かめる（外へは、つながない）
+    #[test]
+    fn with_a_real_uvx_command_in_the_run_phase_only_the_pypi_hosts_stay_open() {
+        use super::super::egress::Tool;
+        use super::super::isolation::fake::FakeIsolation;
+        use std::io::{Read, Write};
+        let (db, item, path) = sample_item("uvx_pypi_only");
+        let iso = FakeIsolation::new();
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let replies: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+        let (n2, r2) = (n.clone(), replies.clone());
+        iso.state.lock().unwrap().on_exec = Some(std::sync::Arc::new(move |addr| {
+            let i = n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(a) = addr else { panic!("uvx を押したので、環境変数は、最後まで渡る") };
+            if i == 0 {
+                return; // インストールの段
+            }
+            for host in ["registry.npmjs.org:443", "github.com:443", "codeload.github.com:443", "pypi.org:22"] {
+                let mut s = std::net::TcpStream::connect(a).unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                s.write_all(format!("CONNECT {host} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                r2.lock().unwrap().push((host.to_string(), String::from_utf8_lossy(&b).lines().next().unwrap_or("").to_string()));
+            }
+        }));
+        let mut prepared = prepare_sample(&db, item, &[0]).unwrap();
+        // 見本の使用例（最後のコマンド）が、本当に uvx のコマンドだった場合
+        let last = prepared.commands.len() - 1;
+        prepared.commands[last] = ["uvx", "conv", "/trial/in/sample.txt"].iter().map(|s| s.to_string()).collect();
+        let prepared = prepared.with_egress(&[Tool::Pip, Tool::Uvx, Tool::Npm, Tool::GitHub]);
+        assert!(prepared.keeps_pypi_in_run_phase());
+        let report = execute(&db, &iso, &prepared, &RunLimits::default(), &|_| Ok(true)).unwrap();
+        assert_eq!(report.status, "ok", "{:?}", report.error);
+        let got = replies.lock().unwrap().clone();
+        assert_eq!(got.len(), 12, "動かす段の 3 回 × 4 宛先: {got:?}");
+        assert!(got.iter().all(|(_, r)| r == "HTTP/1.1 403 Forbidden"), "{got:?}");
+        let rec = db.run_egress(report.run_id.unwrap()).unwrap().unwrap();
+        for host in ["registry.npmjs.org", "github.com", "codeload.github.com"] {
+            let e = rec.entries.iter().find(|e| e.host == host).unwrap_or_else(|| panic!("{host}: {:?}", rec.entries));
+            assert_eq!((e.verdict.as_str(), e.count), ("deny", 3));
+            assert!(e.reason.as_deref().unwrap_or("").contains("許可リスト"), "閉じている宛先は、許可リストにない: {e:?}");
+        }
+        let p22 = rec.entries.iter().find(|e| e.host == "pypi.org" && e.port == 22).expect("pypi.org:22 の試み");
+        assert_eq!(p22.count, 3);
+        assert!(p22.reason.as_deref().unwrap_or("").contains("ポート 22"), "PyPI が開いているので、拒否の理由はポートの制限: {p22:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 読めない出力があったとき: 写せたものは残り、作業フォルダは消さずに残る（消すと二度と取り出せない）。実行は「失敗」で、場所を知らせる
+    #[test]
+    fn an_unreadable_output_keeps_the_work_folder_and_says_where() {
+        use super::super::isolation::fake::FakeIsolation;
+        use std::os::unix::fs::PermissionsExt;
+        let (db, item, path) = sample_item("unreadable_out");
+        let work = path.with_file_name("sample-runs").join("1").join("work");
+        let iso = FakeIsolation::new();
+        iso.state.lock().unwrap().writes = vec![("result.md".into(), "# done".into())];
+        let w = work.clone();
+        // コンテナの中のプログラムが、読めない権限のファイルを作ったつもり
+        iso.state.lock().unwrap().on_exec = Some(std::sync::Arc::new(move |_| {
+            let f = w.join("secret.txt");
+            if !f.exists() {
+                std::fs::write(&f, "no").unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }));
+        let report = cmd_run_sample(&db, item, &[0], &[], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
+        assert_eq!((report.status.as_str(), report.cleanup.as_str()), ("failed", "deleted"), "{:?}", report.error);
+        let err = report.error.clone().unwrap();
+        assert!(err.contains("読めなかった出力があります（secret.txt）") && err.contains("作業フォルダは、消さずに残しました") && err.contains(&work.display().to_string()), "{err}");
+        assert!(work.join("secret.txt").exists(), "作業フォルダが残っている");
+        let rec = record_of(&db, report.run_id.unwrap());
+        assert_eq!(rec.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["result.md"], "読めたものは、写せている");
+        assert!(rec.copy_error.as_deref().unwrap_or("").contains("secret.txt"), "{rec:?}");
+        assert!(db.get_run(report.run_id.unwrap()).unwrap().unwrap().finished_at.is_some());
+        std::fs::set_permissions(work.join("secret.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 記録の保存が失敗しても（DB の書き込み拒否）、後片付けと終了の記録まで進む: 結果は「失敗」・片付けは「削除済み」・終了時刻あり・
+    /// コンテナもネットワークも残らない・理由が実行の理由に残る。3 か所: 途中経過（mark_sample）・見本の結果・外向きの通信の記録
+    #[test]
+    fn a_failing_record_write_still_cleans_up_and_finishes_the_run() {
+        use super::super::egress::Tool;
+        use super::super::isolation::fake::FakeIsolation;
+        for (tag, column, allow, what) in [
+            ("mark", "mode", vec![], "見本の実行の途中経過"),
+            ("result", "sample_json", vec![], "見本の結果"),
+            ("egress", "egress_tools", vec![Tool::Pip], "外向きの通信の記録"),
+        ] {
+            let (db, item, path) = sample_item(&format!("savefail_{tag}"));
+            db.raw().execute_batch(&format!("CREATE TRIGGER deny_write BEFORE UPDATE OF {column} ON runs BEGIN SELECT RAISE(ABORT, 'テスト: 書き込み拒否'); END;")).unwrap();
+            let iso = FakeIsolation::new();
+            iso.state.lock().unwrap().writes = vec![("result.md".into(), "# done".into())];
+            let report = cmd_run_sample(&db, item, &[0], &allow, &iso, &RunLimits::default(), &|_| Ok(true)).unwrap_or_else(|e| panic!("{tag}: ? で抜けた: {e:#}"));
+            let err = report.error.clone().unwrap_or_default();
+            assert_eq!((report.status.as_str(), report.cleanup.as_str()), ("failed", "deleted"), "{tag}: {err}");
+            assert!(err.contains(what) && err.contains("書き込み拒否"), "{tag}: {err}");
+            let run = db.get_run(report.run_id.unwrap()).unwrap().unwrap();
+            assert!(run.finished_at.is_some() && run.status == "failed" && run.cleanup == "deleted", "{tag}: {run:?}");
+            let st = iso.state.lock().unwrap();
+            assert!(st.containers.is_empty() && st.networks.is_empty(), "{tag}: 残っている");
+            drop(st);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// 実際に作られる起動用ファイル（通常・見本・サーバー型）に `--allow` を足すと、実行の行が、clap で読める形のまま、道具を含む
+    #[test]
+    fn real_launch_files_get_the_allow_flag_and_still_parse_as_a_run_command() {
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(subcommand)]
+            c: TryCmd,
+        }
+        use clap::Parser;
+        let (db, item, path) = sample_item("launch_allow");
+        let allow = [Tool::Pip, Tool::Npm];
+        let run_line = |script: &std::path::Path| -> String {
+            let body = std::fs::read_to_string(script).unwrap();
+            body.lines().find(|l| l.contains(&format!(" run {} --pick", item))).unwrap_or_else(|| panic!("実行の行が無い:\n{body}")).to_string()
+        };
+        // 通常
+        let normal = cmd_launch_script(&db, &path, true, item, &[0], None).unwrap();
+        add_allow_to_script(&normal, item, &[0], &allow).unwrap();
+        let line = run_line(&normal);
+        assert!(line.contains(&format!(" run {} --pick 0 --allow pip,npm", item)), "{line}");
+        // 見本
+        let sample = cmd_launch_sample_script(&db, &path, true, item, &[0]).unwrap();
+        add_allow_to_script(&sample, item, &[0], &allow).unwrap();
+        let line_s = run_line(&sample);
+        assert!(line_s.ends_with(" --pick 0 --allow pip,npm --sample"), "{line_s}");
+        // どちらも、実行の部分が、clap で読めて、道具が入っている
+        for l in [&line, &line_s] {
+            let tail = &l[l.find(" run ").unwrap() + 1..];
+            let mut argv = vec!["x"];
+            argv.extend(tail.split_whitespace());
+            match W::try_parse_from(argv).unwrap().c {
+                TryCmd::Run { allow: a, pick, .. } => assert_eq!((a, pick), (vec![Tool::Pip, Tool::Npm], vec![0])),
+                _ => panic!("run のはず"),
+            }
+        }
+        // サーバー型（足す引数は、引用符つき）
+        let ls = LaunchServe { port: 8000, args: "--host 0.0.0.0".into() };
+        let serve = cmd_launch_script(&db, &path, true, item, &[0], Some(&ls)).unwrap();
+        add_allow_to_script(&serve, item, &[0], &allow).unwrap();
+        let line_v = run_line(&serve);
+        assert!(line_v.contains(&format!(" run {} --pick 0 --allow pip,npm --serve 8000", item)), "{line_v}");
+        // 付けない: 行は変わらない
+        let plain = cmd_launch_script(&db, &path, true, item, &[0], None).unwrap();
+        let before = std::fs::read_to_string(&plain).unwrap();
+        add_allow_to_script(&plain, item, &[0], &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), before);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 窓の目視用の、架空のデモ DB を作る（通常のテストでは走らない）。
+    /// `MRTRIAL_DEMO_DB=<書き出す DB のパス> cargo test -p mrtrial build_demo_db_for_the_window -- --ignored`
+    #[test]
+    #[ignore]
+    fn build_demo_db_for_the_window() {
+        use crate::trial::db::{EgressRow, NewRun};
+        let out = std::env::var("MRTRIAL_DEMO_DB").expect("MRTRIAL_DEMO_DB");
+        let (db, item, path) = sample_item("demo_window");
+        let row = |v: &str, h: &str, reason: Option<&str>, n: i64| EgressRow { verdict: v.into(), host: h.into(), port: 443, reason: reason.map(String::from), count: n, first_at: "t".into(), last_at: "t".into() };
+        let r1 = db.create_run(&NewRun { item_id: item, evaluation_id: None, backend: "apple", image: "python:3.12-slim", approval_hash: "h1" }).unwrap();
+        db.start_run(r1, "demo-1", None).unwrap();
+        db.add_run_command(r1, 0, &["pip".into(), "install".into(), "conv".into()], Some(1), false, 900, "", "ERROR: Could not find a version that satisfies the requirement conv").unwrap();
+        db.finish_run(r1, "failed", Some("インストールに失敗しました"), None, "deleted").unwrap();
+        let r2 = db.create_run(&NewRun { item_id: item, evaluation_id: None, backend: "apple", image: "python:3.12-slim", approval_hash: "h2" }).unwrap();
+        db.start_run(r2, "demo-2", None).unwrap();
+        db.add_run_command(r2, 0, &["pip".into(), "install".into(), "conv".into()], Some(0), false, 2100, "Successfully installed conv-1.0", "").unwrap();
+        db.add_run_command(r2, 1, &["conv".into(), "report.pdf".into()], Some(1), false, 300, "", "connecting to registry.npmjs.org failed").unwrap();
+        db.finish_run(r2, "failed", None, None, "deleted").unwrap();
+        db.save_egress(r2, &["pip".to_string()], 0, &[
+            row("allow", "pypi.org", None, 2), row("allow", "files.pythonhosted.org", None, 1),
+            row("deny", "registry.npmjs.org", Some("許可リストにない"), 3), row("deny", "telemetry.example.test", Some("許可リストにない"), 1),
+        ]).unwrap();
+        drop(db);
+        std::fs::copy(&path, &out).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 窓が読む JSON: 開けられる道具の表（core の表そのもの）と、実行ごとの通信の記録・案内。押さなかった実行は null
+    #[test]
+    fn the_item_json_carries_the_tool_table_and_each_runs_traffic_record() {
+        use crate::trial::db::EgressRow;
+        let (db, item, path) = sample_item("json_egress");
+        let mk = || db.create_run(&crate::trial::db::NewRun { item_id: item, evaluation_id: None, backend: "b", image: "i", approval_hash: "h" }).unwrap();
+        let row = |v: &str, h: &str, reason: Option<&str>, n: i64| EgressRow { verdict: v.into(), host: h.into(), port: 443, reason: reason.map(String::from), count: n, first_at: "t".into(), last_at: "t".into() };
+        let (plain, pressed) = (mk(), mk());
+        db.save_egress(pressed, &["pip".to_string()], 1, &[
+            row("allow", "pypi.org", None, 2), row("deny", "registry.npmjs.org", Some("許可リストにない"), 3), row("deny", "evil\u{1b}[2J.test", Some("x"), 1),
+        ]).unwrap();
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        // 道具の表: core の表と同じ
+        let tools = d["egress_tools"].as_array().unwrap();
+        assert_eq!(tools.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), ["uvx", "pip", "npm", "github"]);
+        assert_eq!(tools[1]["hosts"], serde_json::json!(["pypi.org", "files.pythonhosted.org"]));
+        assert_eq!(tools[3]["hosts"], serde_json::json!(["github.com", "codeload.github.com"]));
+        // 実行ごと（新しい順）
+        let runs = d["runs"].as_array().unwrap();
+        let by_id = |id: i64| runs.iter().find(|r| r["id"] == id).unwrap();
+        assert!(by_id(plain)["egress"].is_null(), "押さなかった実行は null");
+        let e = &by_id(pressed)["egress"];
+        assert_eq!((e["tools"].clone(), e["dropped"].clone()), (serde_json::json!(["pip"]), serde_json::json!(1)));
+        assert_eq!(e["entries"][0], serde_json::json!({"verdict": "allow", "host": "pypi.org", "port": 443, "count": 2, "reason": null}));
+        assert_eq!(e["entries"][1]["reason"], "許可リストにない");
+        assert_eq!(e["suggest"], serde_json::json!(["npm"]));
+        let host = e["entries"][2]["host"].as_str().unwrap();
+        assert!(!host.chars().any(|c| c.is_control()), "制御文字は、見える形にする: {host:?}");
+        assert_eq!(e["uncovered"].as_array().unwrap().len(), 1);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -2585,7 +3089,7 @@ mod tests {
         ] {
             let iso = FakeIsolation::new();
             iso.state.lock().unwrap().script = script.into();
-            let report = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
+            let report = cmd_run_sample(&db, item, &[0], &[], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
             assert_eq!(report.status, "failed");
             assert_eq!(db.get_run(report.run_id.unwrap()).unwrap().unwrap().mode, mode);
         }
@@ -2599,7 +3103,7 @@ mod tests {
         for _ in 0..2 {
             let iso = FakeIsolation::new();
             iso.state.lock().unwrap().writes = (0..PREVIEW_FILES + 2).map(|i| (format!("{}.txt", i), "body".to_string())).collect();
-            cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
+            cmd_run_sample(&db, item, &[0], &[], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap();
         }
         let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         let previews = |run: usize| d["runs"][run]["sample"]["files"].as_array().unwrap().iter().filter(|f| f["preview"].is_string()).count();
@@ -2702,6 +3206,116 @@ mod tests {
         // 誰も待ち受けていない
         let p = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         assert!(!http_probe(p));
+    }
+
+    /// `--allow pip,npm` も `--allow pip --allow npm` も読める。知らない名前・空は、エラー
+    #[test]
+    fn allow_takes_known_tools_comma_separated_or_repeated_and_rejects_the_rest() {
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(subcommand)]
+            c: TryCmd,
+        }
+        use clap::Parser;
+        let allow_of = |args: &[&str]| -> std::result::Result<Vec<Tool>, String> {
+            let mut v = vec!["x", "run", "2", "--pick", "0"];
+            v.extend_from_slice(args);
+            match W::try_parse_from(v) {
+                Ok(W { c: TryCmd::Run { allow, .. } }) => Ok(allow),
+                Ok(_) => panic!("run のはず"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(allow_of(&[]).unwrap(), Vec::<Tool>::new(), "付けなければ、何も開けない");
+        assert_eq!(allow_of(&["--allow", "pip,npm"]).unwrap(), [Tool::Pip, Tool::Npm]);
+        assert_eq!(allow_of(&["--allow", "pip", "--allow", "github"]).unwrap(), [Tool::Pip, Tool::GitHub]);
+        assert_eq!(allow_of(&["--allow", "UVX"]).unwrap(), [Tool::Uvx]);
+        for bad in ["cargo", "pip,cargo", "", "pypi.org", "*", "pip;rm"] {
+            let e = allow_of(&["--allow", bad]).unwrap_err();
+            assert!(e.contains("開けられる道具ではありません") || e.contains("a value is required") || e.contains("is not a tool"), "{bad}: {e}");
+        }
+        // launch-script も、同じ名前を受け付ける
+        let ok = W::try_parse_from(["x", "launch-script", "2", "--pick", "0", "--allow", "npm"]).unwrap();
+        assert!(matches!(ok.c, TryCmd::LaunchScript { ref allow, .. } if *allow == [Tool::Npm]));
+    }
+
+    /// 起動用のファイルの実行の行に、`--allow` が足される（`--sample` の前）。行が 1 つに決まらなければ、エラー
+    #[test]
+    fn the_launch_file_gets_the_allow_flag_in_the_run_line() {
+        let dir = std::env::temp_dir().join(format!("mrtrial_allow_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.command");
+        std::fs::write(&f, "#!/bin/sh\n'/x/mrtrial' run 5 --pick 0,1 --sample\n").unwrap();
+        add_allow_to_script(&f, 5, &[0, 1], &[Tool::Pip, Tool::Npm]).unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().contains(" run 5 --pick 0,1 --allow pip,npm --sample\n"));
+        // 付けないときは、何も変えない
+        let before = std::fs::read_to_string(&f).unwrap();
+        add_allow_to_script(&f, 5, &[0, 1], &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+        // 実行の行が無い・2 つある
+        assert!(add_allow_to_script(&f, 9, &[0], &[Tool::Pip]).is_err());
+        std::fs::write(&f, " run 5 --pick 0\n run 5 --pick 0\n").unwrap();
+        assert!(add_allow_to_script(&f, 5, &[0], &[Tool::Pip]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 実行後の表示: 押さない実行は何も出さない。押した実行は、許可・拒否・回数・理由と、まだ押していないボタンの案内
+    #[test]
+    fn the_egress_report_lists_traffic_and_suggests_only_unpressed_buttons() {
+        use crate::trial::db::EgressRow;
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        let mk = || db.create_run(&crate::trial::db::NewRun { item_id: item, evaluation_id: None, backend: "b", image: "i", approval_hash: "h" }).unwrap();
+        let row = |v: &str, h: &str, port: i64, reason: Option<&str>, n: i64| EgressRow { verdict: v.into(), host: h.into(), port, reason: reason.map(String::from), count: n, first_at: "t".into(), last_at: "t".into() };
+        let unpressed = mk();
+        assert_eq!(render_egress(&db, unpressed).unwrap(), "", "押さない実行は、何も出さない");
+        let r = mk();
+        db.save_egress(r, &["pip".to_string()], 2, &[
+            row("allow", "pypi.org", 443, None, 2),
+            row("allow", "files.pythonhosted.org", 443, Some("つながらない"), 1),
+            row("deny", "registry.npmjs.org", 443, Some("許可リストにない"), 3),
+            row("deny", "github.com", 443, Some("許可リストにない"), 1),
+            row("deny", "evil.test", 443, Some("許可リストにない"), 1),
+            row("deny", "pypi.org", 443, Some("許可リストにない"), 3),
+        ]).unwrap();
+        let t = render_egress(&db, r).unwrap();
+        for want in ["通信の記録（押したボタン: pip）", "許可  pypi.org:443 ×2", "（つながらなかった: つながらない）", "拒否  registry.npmjs.org:443 ×3（許可リストにない）",
+            "新しい拒否 2 件は、記録していません", "--allow pip,npm,github", "どのボタンにも無いホスト", "evil.test"] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        assert!(t.contains("この実行では、開けていません"), "{t}");
+        // 押した道具の宛先（pypi.org）の拒否は、案内しない。案内の行は、ちょうど pip,npm,github（uvx は付かない）
+        let line = t.lines().find(|l| l.contains("--allow")).unwrap();
+        assert!(line.ends_with("--allow pip,npm,github"), "{line}");
+        assert_eq!(t.lines().filter(|l| l.contains("--allow")).count(), 1);
+        let other = t.lines().find(|l| l.contains("どのボタンにも無いホスト")).unwrap();
+        assert!(other.ends_with("（この版では、開ける方法がありません）: evil.test"), "{other}");
+        // npm だけ押した実行で pypi.org が拒否されたら、uvx ではなく pip を勧める。実行したコマンドが uvx なら、uvx を勧める
+        let mk_cmd = |run: i64, argv: &[&str]| db.add_run_command(run, 0, &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(0), false, 1, "", "").unwrap();
+        for (argv, tool, want) in [(&["pip", "install", "x"][..], "npm", "--allow npm,pip\n"), (&["uvx", "ruff"][..], "npm", "--allow npm,uvx\n"), (&["uv", "tool", "run", "ruff"][..], "npm", "--allow npm,uvx\n")] {
+            let rr = mk();
+            mk_cmd(rr, argv);
+            db.save_egress(rr, &[tool.to_string()], 0, &[row("deny", "pypi.org", 443, Some("許可リストにない"), 1)]).unwrap();
+            let t = render_egress(&db, rr).unwrap();
+            assert!(t.contains(want), "{argv:?}\n{t}");
+        }
+        // pip を押した実行で、pypi.org の拒否だけなら、案内は出ない
+        let rr = mk();
+        db.save_egress(rr, &["pip".to_string()], 0, &[row("deny", "pypi.org", 443, Some("許可リストにない"), 3)]).unwrap();
+        assert!(!render_egress(&db, rr).unwrap().contains("--allow"));
+        // uvx を押した実行で、pypi.org の拒否も、案内しない
+        let rr = mk();
+        db.save_egress(rr, &["uvx".to_string()], 0, &[row("deny", "files.pythonhosted.org", 443, Some("x"), 1)]).unwrap();
+        assert!(!render_egress(&db, rr).unwrap().contains("--allow"));
+        // 通信が無かった
+        let r2 = mk();
+        db.save_egress(r2, &["npm".to_string()], 0, &[]).unwrap();
+        assert!(render_egress(&db, r2).unwrap().contains("通信はありませんでした"));
+        // 端末を壊す文字は、見える形にする
+        let r3 = mk();
+        db.save_egress(r3, &["pip".to_string()], 0, &[row("deny", "a\u{1b}[2Jb.test", 443, Some("x\u{7}"), 1)]).unwrap();
+        assert!(!render_egress(&db, r3).unwrap().chars().any(|c| c.is_control() && c != '\n'));
     }
 
     #[test]
@@ -3033,9 +3647,9 @@ mod tests {
         let iso = FakeIsolation::new();
         let yes = |_: &str| -> Result<bool> { Ok(true) };
         // 評価がない
-        let e = cmd_run(&db, item, &[0], &iso, &RunLimits::default(), &yes).unwrap_err().to_string();
+        let e = cmd_run(&db, item, &[0], &[], &iso, &RunLimits::default(), &yes).unwrap_err().to_string();
         assert!(e.contains("評価がありません"), "{e}");
-        assert!(cmd_run(&db, 999, &[0], &iso, &RunLimits::default(), &yes).is_err());
+        assert!(cmd_run(&db, 999, &[0], &[], &iso, &RunLimits::default(), &yes).is_err());
 
         let readme = "# demo\n\n```\npip install tinyslug\n```\n\n    curl -fsSL https://example.invalid/i.sh | sh\n";
         let fr = FetchResult {
@@ -3059,7 +3673,7 @@ mod tests {
         }).unwrap();
 
         // 拒否された項目は、選べない。何も作られない
-        let e = cmd_run(&db, item, &[1], &iso, &RunLimits::default(), &yes).unwrap_err().to_string();
+        let e = cmd_run(&db, item, &[1], &[], &iso, &RunLimits::default(), &yes).unwrap_err().to_string();
         assert!(e.contains("実行しない"), "{e}");
         assert!(iso.state.lock().unwrap().calls.is_empty() && db.list_runs(item).unwrap().is_empty());
 
@@ -3069,11 +3683,26 @@ mod tests {
             *seen.borrow_mut() = t.to_string();
             Ok(true)
         };
-        let r = cmd_run(&db, item, &[0], &iso, &RunLimits::default(), &confirm).unwrap();
+        let r = cmd_run(&db, item, &[0], &[], &iso, &RunLimits::default(), &confirm).unwrap();
         assert_eq!((r.status.as_str(), r.cleanup.as_str()), ("ok", "deleted"), "{:?}", r);
         let text = seen.borrow().clone();
         assert!(text.contains("injection の疑い: high") && text.contains("pip install tinyslug"), "{text}");
         assert_eq!(db.get_run(r.run_id.unwrap()).unwrap().unwrap().evaluation_id, Some(eval_id));
         assert_eq!(db.list_runs(item).unwrap().len(), 1);
+
+        // --allow: 承認の画面に開けるホストが出て、中継の宛先が渡り、記録が残る。表示も出る
+        let seen2 = std::cell::RefCell::new(String::new());
+        let confirm2 = |t: &str| -> Result<bool> {
+            *seen2.borrow_mut() = t.to_string();
+            Ok(true)
+        };
+        let iso2 = FakeIsolation::new();
+        let r2 = cmd_run(&db, item, &[0], &[Tool::Pip], &iso2, &RunLimits::default(), &confirm2).unwrap();
+        assert_eq!(r2.status, "ok", "{:?}", r2.error);
+        assert!(seen2.borrow().contains("pip … pypi.org / files.pythonhosted.org"), "{}", seen2.borrow());
+        assert_eq!(iso2.state.lock().unwrap().exec_proxies.iter().map(|p| p.is_some()).collect::<Vec<_>>(), [true]);
+        assert!(render_egress(&db, r2.run_id.unwrap()).unwrap().contains("押したボタン: pip"));
+        // 押さない実行とは、承認の目印が違う
+        assert_ne!(db.get_run(r2.run_id.unwrap()).unwrap().unwrap().approval_hash, db.get_run(r.run_id.unwrap()).unwrap().unwrap().approval_hash);
     }
 }

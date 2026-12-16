@@ -1051,6 +1051,18 @@ exit 0
             assert_eq!(r.status == "ok", expect_ok, "{label}: {:?}", r.error);
             assert_eq!(r.cleanup, "deleted", "{label}");
             assert_eq!(owned(&ac), (vec![], vec![]), "{label}: 終わったあと、残らない");
+            // 記録: 押した実行は、通した宛先が ALLOW で残る。押さない実行は、記録が無い
+            let rec = db.run_egress(r.run_id.unwrap()).unwrap();
+            println!("{label}: egress={:?}", rec);
+            if expect_ok {
+                let rec = rec.expect("押した実行には、記録がある");
+                assert_eq!(rec.tools, ["pip"]);
+                assert!(rec.entries.iter().any(|e| e.verdict == "allow" && e.host == "pypi.org" && e.count >= 1), "{:?}", rec.entries);
+                assert!(rec.entries.iter().any(|e| e.verdict == "allow" && e.host == "files.pythonhosted.org"), "{:?}", rec.entries);
+                assert!(rec.entries.iter().all(|e| e.verdict == "allow"), "拒否は無いはず: {:?}", rec.entries);
+            } else {
+                assert!(rec.is_none());
+            }
         }
     }
 

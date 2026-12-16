@@ -33,6 +33,19 @@ final class TrialViewModel: ObservableObject {
         var argsText = ""
     }
     @Published var serveDraft: ServeDraft?
+    /// 外向きの通信を開ける道具を、どこまで押したか（入れ方の行・見本の行ごと）。**覚えない**: 端末を開いたら、品目を選び直したら、消える
+    /// （前の実行で開けたものが、気づかないまま次の実行でも開いている、ということを避ける）
+    @Published private(set) var allowDraft: [String: Set<String>] = [:]
+    /// 実行の種類ごとに別の指定（入れ方の実行と、見本の実行は、別物。押したものは、その実行にしか効かない）
+    static func planKey(_ item: TrialListItem) -> String { "plan-\(item.item_id)" }
+    static func sampleKey(_ item: TrialListItem) -> String { "sample-\(item.item_id)" }
+    func allowList(_ key: String) -> [String] { TrialRules.allowValue(allowDraft[key] ?? []) }
+    func toggleAllow(_ key: String, _ tool: String) {
+        guard TrialRules.egressToolOrder.contains(tool) else { return }
+        var s = allowDraft[key] ?? []
+        if s.contains(tool) { s.remove(tool) } else { s.insert(tool) }
+        allowDraft[key] = s
+    }
     /// 追加パネル（登録と検索）
     @Published var showAdd = false
     /// 検索語入り（似たもの）で開いたか。開いたときから、結果を出せる大きさにする
@@ -154,6 +167,7 @@ final class TrialViewModel: ObservableObject {
     }
 
     func select(_ id: Int?) {
+        allowDraft = [:]
         if id != selectedId { detailTab = .overview }
         selectedId = id
         banner = nil
@@ -370,12 +384,12 @@ final class TrialViewModel: ObservableObject {
     /// 端末で承認して実行する: 起動用のファイル（.command）を作らせて、端末で開く。
     /// 承認は、開いた端末の中で、`try run` が求める（窓は、承認を受けない・自動化しない）
     func runInTerminal(_ item: TrialListItem, index: Int) {
-        launch(item, index: index, serve: nil)
+        launch(item, index: index, serve: nil, allowKey: Self.planKey(item))
     }
 
     /// 見本の実行も、承認は端末で行う
     func runSampleInTerminal(_ item: TrialListItem, index: Int) {
-        launch(item, index: index, serve: nil, sample: true)
+        launch(item, index: index, serve: nil, sample: true, allowKey: Self.sampleKey(item))
     }
 
     func openResults(_ sample: TrialDetail.Run.Sample) {
@@ -405,7 +419,7 @@ final class TrialViewModel: ObservableObject {
         guard let d = serveDraft, d.itemId == item.item_id, d.index == index else { return }
         switch TrialRules.parseServe(portText: d.portText, argsText: d.argsText) {
         case .invalid(let m): fail(m, full: m)
-        case .ok(let s): launch(item, index: index, serve: s)
+        case .ok(let s): launch(item, index: index, serve: s, allowKey: Self.planKey(item))
         }
     }
 
@@ -467,10 +481,12 @@ final class TrialViewModel: ObservableObject {
         if !opener(url) { fail(tr("結果のファイルを開けませんでした", "Couldn't open the result file"), full: url.path) }
     }
 
-    private func launch(_ item: TrialListItem, index: Int, serve: ServeSpec?, sample: Bool = false) {
+    private func launch(_ item: TrialListItem, index: Int, serve: ServeSpec?, sample: Bool = false, allowKey: String) {
         guard !isBusy else { return }
         banner = nil
         var a = ["launch-script", String(item.item_id), "--pick", String(index)]
+        let allow = allowList(allowKey)
+        if !allow.isEmpty { a += ["--allow", allow.joined(separator: ",")] }
         if sample { a.append("--sample") }
         if let s = serve {
             a += ["--serve", String(s.port)]
@@ -487,6 +503,7 @@ final class TrialViewModel: ObservableObject {
                 self.fail(tr("端末を開けませんでした", "Couldn't open the Terminal"), full: tr("開こうとしたファイル: \(path)", "File that failed to open: \(path)"))
             } else {
                 self.serveDraft = nil
+                self.allowDraft = [:]   // 覚えない
             }
         }
     }
@@ -496,6 +513,8 @@ final class TrialViewModel: ObservableObject {
         var parts = ["mrtrial"]
         parts += dbArgs.map { $0.contains(" ") ? "'\($0)'" : $0 }
         parts += ["run", String(item.item_id), "--pick", String(index)]
+        let allow = allowList(Self.planKey(item))
+        if !allow.isEmpty { parts += ["--allow", allow.joined(separator: ",")] }
         if let s = serve {
             parts += ["--serve", String(s.port)]
             if !s.args.isEmpty { parts += ["--serve-args", TrialRules.shQuote(s.args)] }

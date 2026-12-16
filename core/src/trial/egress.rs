@@ -98,7 +98,10 @@ struct Log {
 }
 
 struct Shared {
-    allow: HashSet<String>,
+    /// 許可する名前。実行の途中で入れ替えられる（`set_allow`）
+    allow: Mutex<HashSet<String>>,
+    /// 許可リストを入れ替えるたびに増える。それより前に開いたトンネルは、閉じる
+    epoch: AtomicUsize,
     connector: Connector,
     log: Mutex<Log>,
     stop: AtomicBool,
@@ -138,6 +141,19 @@ impl std::fmt::Debug for EgressProxy {
     }
 }
 
+/// 許可する名前の一覧を、検証して集める（空でもよい）
+fn allow_set(allow: &[&str]) -> Result<HashSet<String>> {
+    let mut set = HashSet::new();
+    for h in allow {
+        let h = h.trim().to_ascii_lowercase();
+        if !valid_allow_entry(&h) {
+            bail!("{}", crate::tf!("許可するホストの名前が不正です（ワイルドカードは使えません）: {}", "Invalid host name in the allow list (wildcards are not supported): {}", h));
+        }
+        set.insert(h);
+    }
+    Ok(set)
+}
+
 fn valid_allow_entry(h: &str) -> bool {
     !h.is_empty() && h.len() <= 253 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
@@ -156,20 +172,14 @@ impl EgressProxy {
         if bind.is_unspecified() {
             bail!("{}", crate::tr!("プロキシは、すべてのアドレス（0.0.0.0）では待ち受けません", "The proxy does not listen on all addresses (0.0.0.0)"));
         }
-        let mut set = HashSet::new();
-        for h in allow {
-            let h = h.trim().to_ascii_lowercase();
-            if !valid_allow_entry(&h) {
-                bail!("{}", crate::tf!("許可するホストの名前が不正です（ワイルドカードは使えません）: {}", "Invalid host name in the allow list (wildcards are not supported): {}", h));
-            }
-            set.insert(h);
-        }
+        let set = allow_set(allow)?;
         let listener = TcpListener::bind(SocketAddr::new(bind, 0))
             .with_context(|| crate::tf!("プロキシの待ち受けを始められませんでした: {}", "Could not start the proxy listener on {}", bind))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
-            allow: set,
+            allow: Mutex::new(set),
+            epoch: AtomicUsize::new(0),
             connector,
             log: Mutex::new(Log { entries: Vec::new(), dropped: 0 }),
             stop: AtomicBool::new(false),
@@ -199,6 +209,16 @@ impl EgressProxy {
     /// 拒否したホスト（重複なし・初めて出た順）。実行の後の「拒否したホスト」の一覧に使う
     pub fn denied_hosts(&self) -> Vec<String> {
         self.hosts(Verdict::Deny)
+    }
+
+    /// 許可リストを入れ替える（空にすると、何も通さない）。**すでに開いているトンネルも、すべて切る**
+    /// （インストールの段で開いたまま残った通信を、動かす段で使わせないため）。不正な名前があれば、何も変えない
+    pub fn set_allow(&self, allow: &[&str]) -> Result<()> {
+        let set = allow_set(allow)?;
+        *self.shared.allow.lock().unwrap_or_else(|e| e.into_inner()) = set;
+        // 先に一覧を入れ替えてから、世代を進める（`handle` は、世代を先に読んでから、一覧を調べる）
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn allowed_hosts(&self) -> Vec<String> {
@@ -315,6 +335,8 @@ fn host_of_uri(target: &str) -> String {
 }
 
 fn handle(mut client: TcpStream, sh: &Arc<Shared>) {
+    // 世代を、許可リストを調べる前に読む（読んだあとに入れ替わったら、トンネルは、閉じられる）
+    let epoch = sh.epoch.load(Ordering::SeqCst);
     let _ = client.set_read_timeout(Some(HEAD_TIMEOUT));
     let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
     let (head, rest) = match read_head(&mut client) {
@@ -339,7 +361,7 @@ fn handle(mut client: TcpStream, sh: &Arc<Shared>) {
             return respond(&mut client, 400, "Bad Request");
         }
     };
-    if !sh.allow.contains(&host) {
+    if !sh.allow.lock().unwrap_or_else(|e| e.into_inner()).contains(&host) {
         sh.record(Verdict::Deny, &host, port, Some(crate::tr!("許可リストにない", "not in the allow list").to_string()));
         return respond(&mut client, 403, "Forbidden");
     }
@@ -349,7 +371,9 @@ fn handle(mut client: TcpStream, sh: &Arc<Shared>) {
     }
     match (sh.connector)(&host, port) {
         Err(e) => {
-            sh.record(Verdict::Allow, &host, port, Some(crate::tf!("つなげなかった（{}）", "could not connect ({})", e.kind())));
+            // エラーの本文も残す（名前が引けない・拒否された、などの本当の理由）。制御文字は除き、長さを切る
+            let detail: String = e.to_string().chars().filter(|c| !c.is_control()).take(200).collect();
+            sh.record(Verdict::Allow, &host, port, Some(crate::tf!("つなげなかった（{}: {}）", "could not connect ({}: {})", e.kind(), detail)));
             respond(&mut client, 502, "Bad Gateway");
         }
         Ok(mut up) => {
@@ -360,12 +384,12 @@ fn handle(mut client: TcpStream, sh: &Arc<Shared>) {
             if !rest.is_empty() && up.write_all(&rest).is_err() {
                 return;
             }
-            relay(client, up, sh);
+            relay(client, up, sh, epoch);
         }
     }
 }
 
-fn relay(client: TcpStream, up: TcpStream, sh: &Arc<Shared>) {
+fn relay(client: TcpStream, up: TcpStream, sh: &Arc<Shared>, epoch: usize) {
     let _ = client.set_read_timeout(Some(POLL));
     let _ = up.set_read_timeout(Some(POLL));
     let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -378,16 +402,16 @@ fn relay(client: TcpStream, up: TcpStream, sh: &Arc<Shared>) {
     // 最後に何かが流れた時刻は、両方向で共有する（大きなものを受け取る間、こちらから何も送らなくても、閉じない）
     let last = Arc::new(Mutex::new(Instant::now()));
     let last2 = last.clone();
-    let t = thread::spawn(move || pump(c2, u2, &sh2, &last2));
-    pump(up, client, sh, &last);
+    let t = thread::spawn(move || pump(c2, u2, &sh2, &last2, epoch));
+    pump(up, client, sh, &last, epoch);
     let _ = t.join();
 }
 
 /// `from` から読んで `to` へ書く。読み終えたら、`to` の書く側だけを閉じる（もう一方向は、そちらの終わりを待つ）
-fn pump(mut from: TcpStream, mut to: TcpStream, sh: &Arc<Shared>, last: &Mutex<Instant>) {
+fn pump(mut from: TcpStream, mut to: TcpStream, sh: &Arc<Shared>, last: &Mutex<Instant>, epoch: usize) {
     let mut buf = [0u8; 16 * 1024];
     loop {
-        if sh.stop.load(Ordering::SeqCst) {
+        if sh.stop.load(Ordering::SeqCst) || sh.epoch.load(Ordering::SeqCst) != epoch {
             let _ = from.shutdown(Shutdown::Both);
             let _ = to.shutdown(Shutdown::Both);
             return;
@@ -417,6 +441,11 @@ fn pump(mut from: TcpStream, mut to: TcpStream, sh: &Arc<Shared>, last: &Mutex<I
 }
 
 /// 利用者が押す、道具ごとのボタン。押したものだけの宛先を、その実行の間だけ開ける（design.md の「決めたこと」）
+/// 取得と実行が 1 回の操作のコマンドか（`uvx …`・`uv tool run …`）。動かす段で PyPI を開けたままにするかの、唯一の根拠
+pub fn is_uvx_command(argv: &[String]) -> bool {
+    matches!(argv, [a, ..] if a == "uvx") || matches!(argv, [a, b, c, ..] if a == "uv" && b == "tool" && c == "run")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     Uvx,
@@ -467,6 +496,36 @@ pub fn hosts_for(tools: &[Tool]) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// 許可リストを空にすると、あとの要求は拒否され、すでに開いているトンネルも切れる。不正な名前では、何も変わらない
+    #[test]
+    fn emptying_the_allow_list_denies_new_requests_and_cuts_open_tunnels() {
+        let (p, _) = proxy(&["allowed.test"]);
+        let (head, mut open) = request(&p, &connect_req("allowed.test:443"));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        open.write_all(b"before").unwrap();
+        let mut b = [0u8; 6];
+        open.read_exact(&mut b).unwrap();
+        // 不正な名前では、変わらない（開いたトンネルも、そのまま）
+        assert!(p.set_allow(&["*.test"]).is_err());
+        open.write_all(b"again!").unwrap();
+        open.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"again!");
+        p.set_allow(&[]).unwrap();
+        // 開いていたトンネルは、切れる
+        open.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = open.write_all(b"after");
+        let r = open.read(&mut b);
+        assert!(matches!(r, Ok(0) | Err(_)) && !matches!(&r, Err(e) if e.kind() == io::ErrorKind::WouldBlock), "切れる: {r:?}");
+        // 新しい要求は、許可していた名前でも、拒否される
+        let (head, _s) = request(&p, &connect_req("allowed.test:443"));
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        assert!(p.entries().iter().any(|e| e.verdict == Verdict::Deny && e.host == "allowed.test"));
+        // もう一度開ける（入れ替えは、双方向）
+        p.set_allow(&["allowed.test"]).unwrap();
+        let (head, _s) = request(&p, &connect_req("allowed.test:443"));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+
     #[test]
     fn each_tool_opens_only_its_own_hosts_and_every_host_is_valid() {
         assert_eq!(Tool::Pip.hosts(), ["pypi.org", "files.pythonhosted.org"]);
@@ -650,12 +709,22 @@ mod tests {
 
     #[test]
     fn allowed_but_unreachable_is_logged_as_allow_with_a_reason() {
-        let c: Connector = Arc::new(|_, _| Err(io::Error::new(io::ErrorKind::ConnectionRefused, "x")));
+        let c: Connector = Arc::new(|_, _| Err(io::Error::other("failed to lookup address:\n\u{1b}[2J nodename nor servname provided")));
         let p = EgressProxy::start_with(LO, &["allowed.test"], c).unwrap();
         let (head, _s) = request(&p, &connect_req("allowed.test:443"));
         assert!(head.starts_with("HTTP/1.1 502"), "{head}");
         let e = p.entries();
         assert_eq!((e[0].verdict, e[0].reason.is_some()), (Verdict::Allow, true));
+        // 本当の理由（エラーの本文）が、記録に残る。制御文字は残らない
+        let r = e[0].reason.clone().unwrap();
+        assert!(r.contains("failed to lookup address") && r.contains("nodename nor servname provided"), "{r}");
+        assert!(!r.chars().any(|c| c.is_control()), "{r:?}");
+        // 長すぎるものは、切る
+        let long = "x".repeat(5000);
+        let c2: Connector = Arc::new(move |_, _| Err(io::Error::other(long.clone())));
+        let p2 = EgressProxy::start_with(LO, &["allowed.test"], c2).unwrap();
+        let _ = request(&p2, &connect_req("allowed.test:443"));
+        assert!(p2.entries()[0].reason.as_ref().unwrap().chars().count() < 300);
     }
 
     #[test]
