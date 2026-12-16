@@ -483,7 +483,7 @@ pub fn egress_view(db: &TryDb, run_id: i64) -> Result<Option<EgressView>> {
     // 拒否したホストのうち、まだ押していないボタンの宛先。**押した道具が開けている宛先は、案内しない**
     // （動かす段で閉じたあとの拒否は、意図どおり。そこで別の道具を勧めると、他人のコードが走る間も道が開いてしまう）。
     // PyPI の宛先は、uvx と pip のどちらにもあるので、実行したコマンドが uvx のときだけ uvx を、それ以外は pip を勧める
-    let used_uvx = db.list_run_commands(run_id)?.iter().any(|c| matches!(c.argv.as_slice(), [a, ..] if a == "uvx") || matches!(c.argv.as_slice(), [a, b, c, ..] if a == "uv" && b == "tool" && c == "run"));
+    let used_uvx = db.list_run_commands(run_id)?.iter().any(|c| super::egress::is_uvx_command(&c.argv));
     let pressed = |t: Tool| record.tools.iter().any(|x| x == t.as_str());
     let mut suggest: Vec<Tool> = Vec::new();
     for e in record.entries.iter().filter(|e| e.verdict == "deny") {

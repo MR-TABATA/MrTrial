@@ -949,6 +949,20 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(4), "上限（400ms）のあとに、閉じられる: {:?}", t.elapsed());
     }
 
+    /// 取得と実行が 1 回の操作のコマンドの判定（動かす段で PyPI を開けたままにするか・拒否の案内で uvx を勧めるかの、唯一の根拠）。
+    /// `uvx …` と `uv tool run …` だけが真。インストールだけのもの・名前に含むだけのものは偽
+    #[test]
+    fn is_uvx_command_is_true_only_for_commands_that_fetch_and_run() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for yes in ["uvx x", "uvx", "uvx --no-cache ruff --version", "uv tool run x", "uv tool run --from x y"] {
+            assert!(is_uvx_command(&v(yes)), "真のはず: {yes}");
+        }
+        for no in ["uv pip install x", "uv tool install x", "uv tool", "uv tool runx", "uv", "pip install uvx", "python -m uvx", "npx uvx", "UVX x", "env uvx x", "sudo uv tool run x", ""] {
+            assert!(!is_uvx_command(&v(no)), "偽のはず: {no:?}");
+        }
+        assert!(!is_uvx_command(&[]), "空");
+    }
+
     #[test]
     fn forbidden_addresses_are_not_connected_to() {
         for ip in ["127.0.0.1", "0.0.0.0", "169.254.1.1", "::1", "::", "fe80::1", "::ffff:127.0.0.1", "224.0.0.1"] {

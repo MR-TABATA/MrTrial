@@ -1025,6 +1025,38 @@ mod tests {
         assert!(en_plain.contains("all outbound traffic is closed except what you select") && en_plain.contains("fails. However"), "{en_plain}");
     }
 
+    /// 動かす段で PyPI を開けたままにする条件: uvx を指定している **かつ**、動かす段のコマンドそのものが `uvx` / `uv tool run`。
+    /// どちらかが欠けたら、閉じる（インストールの段だけが uvx の場合・見本でない実行も、閉じる）
+    #[test]
+    fn pypi_stays_open_in_the_run_phase_only_when_uvx_is_pressed_and_the_run_phase_really_runs_uvx() {
+        use super::egress::Tool;
+        let plan = |usage: &[&str]| crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: usage.iter().map(|s| s.to_string()).collect(), help: vec!["conv".into(), "--help".into()], dist: Some("conv".into()),
+        };
+        let sample = |usage: &[&str]| prepare(7, None, &entries(), &[0]).unwrap().with_sample(&plan(usage), "/x/sample-runs".into());
+        let cases: [(&[&str], &[Tool], bool); 7] = [
+            (&["uvx", "x"], &[Tool::Uvx], true),
+            (&["uv", "tool", "run", "x"], &[Tool::Uvx], true),
+            (&["uvx", "x"], &[Tool::Uvx, Tool::Pip, Tool::Npm, Tool::GitHub], true),
+            (&["conv", "/trial/in/sample.txt"], &[Tool::Uvx], false),   // pip で入れて直接動かす: uvx を指定しただけ
+            (&["uv", "tool", "install", "x"], &[Tool::Uvx], false),
+            (&["uvx", "x"], &[Tool::Pip], false),                         // 動かす段は uvx だが、uvx を指定していない
+            (&["uvx", "x"], &[], false),
+        ];
+        for (usage, tools, want) in cases {
+            assert_eq!(sample(usage).with_egress(tools).keeps_pypi_in_run_phase(), want, "{usage:?} {tools:?}");
+        }
+        // インストールの段（最初のコマンド）だけが uvx: 動かす段は閉じる
+        let mut p = sample(&["conv", "/trial/in/sample.txt"]);
+        p.commands[0] = vec!["uvx".into(), "x".into()];
+        assert!(!p.with_egress(&[Tool::Uvx]).keeps_pypi_in_run_phase());
+        // 見本でない実行は、段が無い（全体が開いている）ので、この判定の対象外
+        let mut plain = prepare(7, None, &entries(), &[0]).unwrap();
+        plain.commands[0] = vec!["uvx".into(), "x".into()];
+        assert!(!plain.with_egress(&[Tool::Uvx]).keeps_pypi_in_run_phase());
+    }
+
     /// 見本の実行: 段（インストールだけ開ける）と、`uvx` の注意
     #[test]
     fn approval_text_for_a_sample_run_shows_the_phases_and_the_uvx_warning() {
