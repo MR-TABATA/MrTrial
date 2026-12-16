@@ -21,11 +21,11 @@ It can also show the README in the window and translate it into your Mac's langu
 ## Requirements
 
 - A Mac with Apple silicon, **macOS 26 or later**
-- [Apple Container](https://github.com/apple/container/releases), started with `container system start` (needed only for step 4)
+- [Apple Container](https://github.com/apple/container/releases), started with `container system start` (needed only for step 4). The outbound-traffic control was built and checked against **1.8.0**; older versions are not checked
 - [Claude Code](https://claude.com/claude-code) CLI (`claude`) and an Anthropic API key
 - To build: Rust, and Swift from Xcode
 
-Tested with macOS 27.2, Apple Container 1.4.1, Claude Code 2.1.346, Swift 6.4.2.
+Tested with macOS 27.2, Claude Code 2.1.346, Swift 6.4.2, and Apple Container 1.8.0 (outbound-traffic control: checked on a real machine with `pip` only so far) or 1.4.1 (the rest).
 
 ## Download
 
@@ -76,7 +76,7 @@ This is for seeing whether a tool works, not only whether it installs. MrTrial r
 ## Before you trust it
 
 - **All outbound traffic from the container is closed except what you select** (each run gets its own isolated network), so installs fail unless you select something. Your files, environment variables and secrets are not passed into it. Services this Mac listens for on all interfaces (such as AirPlay) can still be reached from the container.
-- **`--allow` opens only the hosts of the tools you name, for that run only**: `uvx` and `pip` open `pypi.org` and `files.pythonhosted.org`; `npm` opens `registry.npmjs.org`; `github` opens `github.com` and `codeload.github.com`. Exact names, port 443 only. They go through a proxy on this Mac, and every allowed and denied request is recorded. The approval screen lists the hosts before you answer.
+- **`--allow` opens only the hosts of the tools you name, for that run only**: `uvx` and `pip` open `pypi.org` and `files.pythonhosted.org`; `npm` opens `registry.npmjs.org`; `github` opens `github.com` and `codeload.github.com`. Exact names, port 443 only. They go through a proxy on this Mac, and every allowed and denied request is recorded. There is no button for anything else (for example, image registries), so those stay closed. The approval screen lists the hosts before you answer.
 - **Anything can be sent to a host you open, and the proxy sees only host names, not the contents.** An opened host is trusted as a whole: a program running in the container can send data to it as freely as it can fetch from it. In a sample run, the hosts are open only while installing, and closed while the program runs, except when a command in the run phase is itself `uvx` (it fetches and runs in one step); then only `pypi.org` and `files.pythonhosted.org` stay open. Selecting `uvx` alone does not keep anything open.
 - **Files from a sample run were made by the program you are checking.** Open them as you would any file from an unknown source.
 - **The evaluation can be wrong.** A repository can contain text written to mislead an AI. Treat the result as a reading aid, and read each command before you approve it.
@@ -88,8 +88,9 @@ This is for seeing whether a tool works, not only whether it installs. MrTrial r
 `docker run`, `pull`, `build` and `docker compose up`, `pull`, `build`, `run` run on a Docker daemon **inside** the Apple Container VM made for that run. You don't need Docker on your Mac.
 
 - Privileges inside that VM are widened so the daemon can start. No folder or Docker socket from your Mac is passed in.
-- For `build` and `compose`, the repository is cloned into the VM first. Preparation steps such as creating `.env` are not done.
-- The `docker:dind` image stays on your Mac. Images pulled inside the VM are deleted with it, so every run downloads them again.
+- For `build` and `compose`, the repository is cloned into the VM first, which needs **GitHub** selected. Preparation steps such as creating `.env` are not done.
+- **No button opens an image registry**, so downloading images from inside the VM is blocked in this version (see "Before you trust it").
+- The `docker:dind` image stays on your Mac. Images inside the VM are deleted with it.
 
 ## What leaves your Mac
 
@@ -99,7 +100,7 @@ This is for seeing whether a tool works, not only whether it installs. MrTrial r
 | Evaluate, translate (only when you ask) | Claude, through `claude` | text of the fetched files, or the README |
 | Viewing a README | GitHub image hosts; other hosts only after you click | image requests |
 | "Web reviews" links | Google, in your browser | repository and owner name |
-| Trying in a container | image registries and package registries | whatever the install command requests |
+| Trying in a container | image registries (to pull the image, from your Mac); from inside the container, only the hosts of the tools you select, through a proxy on this Mac that records every request | whatever the program in the container sends to those hosts |
 
 Evaluation and translation are billed to your Anthropic API key.
 
