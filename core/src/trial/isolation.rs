@@ -3,6 +3,7 @@
 //! **渡せるものを、型で絞っている**: コンテナを作るときに渡せるのは、名前・イメージ・CPU・メモリと、
 //! 公開するポート（`Publish`・1 つだけ・ホスト側は `127.0.0.1` 固定。設計: server-trial.md §5）だけ。
 //! マウントは、見本の実行の 2 フォルダ（`SampleMounts`）だけ。環境変数・ボリュームは、渡す手段が無い（渡したくなったら、この型を変える＝目に付く変更になる）。
+//! ネットワークは、自分が作った外へ出られないもの（`--internal`）の名前だけ（`ContainerSpec::network`）。外へ出る道は、中継（`egress.rs`）だけにする。
 //! 本物の実装（Apple Container）は、まだ無い（§10.6 の 3）。
 
 use anyhow::Result;
@@ -35,6 +36,8 @@ pub struct ContainerSpec {
     pub nested_docker: bool,
     /// 見本の実行のための、専用の 2 フォルダだけのマウント（本人のファイルは、渡さない）
     pub sample: Option<SampleMounts>,
+    /// 付けるネットワーク。`create_internal_network` で作った、自分の名前のものだけ（外へ出られない）。None なら、既定のネットワーク
+    pub network: Option<String>,
 }
 
 /// 渡せるマウントは、この形だけ: 入力（読み取り専用）と、出力の作業フォルダ
@@ -67,6 +70,17 @@ pub trait Isolation {
     fn read_server_log(&self, container: &str, tail_lines: usize) -> Result<String>;
     /// 止めて、消す。無いものを消そうとしても、エラーにしない
     fn stop_and_delete(&self, container: &str) -> Result<()>;
+    /// 外へ出られないネットワーク（`--internal`）を、目印のラベルつきで作る。名前は、自分のもの（`NAME_PREFIX` ＋数字）だけ
+    fn create_internal_network(&self, name: &str) -> Result<()>;
+    /// 自分のネットワークを消す。無いものを消そうとしても、エラーにしない（消えたかは、一覧で確かめる）。コンテナが付いたままだと消せない
+    fn delete_network(&self, name: &str) -> Result<()>;
+    /// 自分の名前のネットワーク（他のものは含めない）
+    fn list_owned_networks(&self) -> Result<Vec<String>>;
+    /// これ以降の `exec`・`start_background` に、中継の宛先（`http_proxy`・`https_proxy` など。秘密ではない）を環境変数で渡す。
+    /// None なら、環境変数は 1 つも渡さない。ゲートウェイのアドレスは、コンテナを起動してから Mac 側に現れるので、作るときには渡せない
+    fn set_exec_proxy(&self, addr: Option<std::net::SocketAddr>);
+    /// 自分のネットワークの、ゲートウェイ（Mac 側）のアドレス。コンテナは、ここへだけ届く。中継は、このアドレスだけで待ち受ける
+    fn network_gateway(&self, name: &str) -> Result<std::net::IpAddr>;
     /// 目印のラベルが付いたコンテナの名前（他のものは含めない）
     fn list_owned(&self) -> Result<Vec<String>>;
     /// データ置き場の容量（KB）。分からなければ None
@@ -143,6 +157,20 @@ pub mod fake {
         /// exec の結果（先頭から使う。空なら、成功を返す）
         pub script: VecDeque<Result<ExecOutcome, String>>,
         pub containers: Vec<String>,
+        /// 今ある（自分の）ネットワーク
+        pub networks: Vec<String>,
+        /// 作るときに渡されたネットワーク
+        pub attached: Vec<Option<String>>,
+        /// いま設定されている、中継の宛先
+        pub exec_proxy: Option<std::net::SocketAddr>,
+        /// exec のたびに、渡された中継の宛先（渡さなければ None）
+        pub exec_proxies: Vec<Option<std::net::SocketAddr>>,
+        /// true なら、ネットワークを作れない
+        pub fail_network_create: bool,
+        /// true なら、ゲートウェイを調べられない
+        pub fail_gateway: bool,
+        /// true なら、ネットワークを消しても残る
+        pub leak_network: bool,
         pub images: Vec<String>,
         pub fail_create: bool,
         /// true なら、stop_and_delete しても、コンテナが残る
@@ -194,6 +222,7 @@ pub mod fake {
                 anyhow::bail!("作れませんでした（偽）");
             }
             st.published.push(spec.publish);
+            st.attached.push(spec.network.clone());
             st.nested.push(spec.nested_docker);
             st.mounts.push(spec.sample.clone());
             if let Some(m) = &spec.sample {
@@ -224,6 +253,8 @@ pub mod fake {
             let mut st = self.state.lock().unwrap();
             st.calls.push(format!("exec {} {}", container, argv.join(" ")));
             st.exec_argvs.push(argv.to_vec());
+            let px = st.exec_proxy;
+            st.exec_proxies.push(px);
             match st.script.pop_front() {
                 Some(Ok(o)) => Ok(o),
                 Some(Err(e)) => Err(anyhow::anyhow!(e)),
@@ -242,6 +273,38 @@ pub mod fake {
         }
         fn list_owned(&self) -> Result<Vec<String>> {
             Ok(self.state.lock().unwrap().containers.clone())
+        }
+        fn create_internal_network(&self, name: &str) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push(format!("network-create {}", name));
+            if st.fail_network_create {
+                anyhow::bail!("ネットワークを作れませんでした（偽）");
+            }
+            st.networks.push(name.to_string());
+            Ok(())
+        }
+        fn delete_network(&self, name: &str) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push(format!("network-delete {}", name));
+            if !st.leak_network {
+                st.networks.retain(|n| n != name);
+            }
+            Ok(())
+        }
+        fn list_owned_networks(&self) -> Result<Vec<String>> {
+            Ok(self.state.lock().unwrap().networks.clone())
+        }
+        fn set_exec_proxy(&self, addr: Option<std::net::SocketAddr>) {
+            self.state.lock().unwrap().exec_proxy = addr;
+        }
+        fn network_gateway(&self, name: &str) -> Result<std::net::IpAddr> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push(format!("network-gateway {}", name));
+            if st.fail_gateway {
+                anyhow::bail!("ゲートウェイを調べられませんでした（偽）");
+            }
+            // 試験では、中継が待ち受けられるように、ループバックを返す
+            Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         }
         fn interrupted(&self) -> bool {
             let st = self.state.lock().unwrap();

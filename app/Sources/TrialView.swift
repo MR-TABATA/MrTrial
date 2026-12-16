@@ -526,9 +526,9 @@ struct TrialDetailPane: View {
                 Text(e).font(.ui(11.5)).foregroundColor(TrialTheme.danger).textSelection(.enabled)
             }
             if r.cleanup == "leftover" {
-                let cmd = "container delete --force \(r.container)"
+                let cmd = "container delete --force \(r.container); container network delete \(r.container)"
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(tr("⚠ コンテナ \(r.container) が残っている可能性があります。中で動いているものが、動き続けているかもしれません。", "⚠ Container \(r.container) may still exist. Whatever runs inside it may still be running."))
+                    Text(tr("⚠ コンテナまたはそのネットワーク \(r.container) が残っている可能性があります。中で動いているものが、動き続けているかもしれません。", "⚠ Container or its network \(r.container) may still exist. Whatever runs inside it may still be running."))
                         .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.danger)
                     HStack(spacing: 8) {
                         Text(cmd).font(.ui(11, design: .monospaced)).textSelection(.enabled)
@@ -800,7 +800,7 @@ struct TrialDetailPane: View {
                 planRow(item, e, injectionLevel: ev.injection.level)
                 Text(tr("使い捨てのコンテナの中で実行します。この Mac には入りません。終わるとコンテナは消えます。", "Runs in a throwaway container. Nothing is installed on this Mac. The container is deleted afterwards."))
                     .font(.ui(11.5)).foregroundColor(.secondary)
-                Label(tr("コンテナの中から、外へは通信できます", "The container can reach the network"), systemImage: "network")
+                Label(tr("コンテナの外向き通信は切ります（今の版では、インストールも失敗します）。この Mac が公開しているサービスには届くことがあります", "Outbound traffic from the container is cut (installs fail in this version). Services this Mac exposes on all interfaces may still be reachable"), systemImage: "network")
                     .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning)
             }
             if let s = ev.sample, primary != nil {

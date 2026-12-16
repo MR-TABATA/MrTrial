@@ -2555,6 +2555,26 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// 見本のフォルダを作れないとき（置き場の名前が、普通のファイル）: エラーを返し、記録は「失敗・片付け済み」。
+    /// コンテナもネットワークも、作らない
+    #[test]
+    fn when_the_sample_folder_cannot_be_created_the_run_is_failed_and_nothing_is_created() {
+        use super::super::isolation::fake::FakeIsolation;
+        let (db, item, path) = sample_item("nofolder");
+        std::fs::write(path.with_file_name("sample-runs"), "ふつうのファイル").unwrap();
+        let iso = FakeIsolation::new();
+        let err = cmd_run_sample(&db, item, &[0], &iso, &RunLimits::default(), &|_| Ok(true)).unwrap_err();
+        assert!(format!("{err:#}").contains("見本のフォルダを作れませんでした") || format!("{err:#}").contains("Could not create the sample folders"), "{err:#}");
+        let runs = db.list_runs(item).unwrap();
+        assert_eq!(runs.len(), 1, "実行の記録は、1 つだけ作られる");
+        let r = db.get_run(runs[0]).unwrap().unwrap();
+        assert_eq!((r.status.as_str(), r.cleanup.as_str()), ("failed", "deleted"), "「実行中」のまま残さない");
+        assert!(r.finished_at.is_some() && r.error.is_some(), "{r:?}");
+        let calls = iso.state.lock().unwrap().calls.clone();
+        assert!(!calls.iter().any(|c| c.starts_with("network-create") || c.starts_with("create")), "コンテナもネットワークも作らない: {calls:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn a_failed_install_is_not_installed_and_a_failed_usage_still_is() {
         use super::super::isolation::fake::FakeIsolation;

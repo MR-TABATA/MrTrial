@@ -264,12 +264,33 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
     use std::os::unix::fs::OpenOptionsExt;
     let (mut files, mut skipped) = (Vec::new(), Vec::new());
     let mut todo = vec![(work.to_path_buf(), String::new(), 0usize)];
+    // コンテナの中のプログラムが、読めない権限のファイルやフォルダを作ることがある。そのときは、そのものだけを飛ばして、
+    // 名前と理由を残す（全体を止めると、すでに写したファイルの一覧も捨てることになる）。作業フォルダ自体が読めないときだけ、失敗にする
+    let unreadable = |skipped: &mut Vec<String>, shown: &str, e: &std::io::Error| {
+        if skipped.len() < MAX_FILES {
+            skipped.push(crate::tf!("{}（読めませんでした: {}）", "{} (could not be read: {})", shown, e));
+        }
+    };
     while let Some((dir, prefix, depth)) = todo.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<std::io::Result<_>>()?;
+        let listed = std::fs::read_dir(&dir).and_then(|r| r.collect::<std::io::Result<Vec<_>>>());
+        let mut entries = match listed {
+            Ok(v) => v,
+            Err(e) if depth > 0 => {
+                unreadable(&mut skipped, prefix.trim_end_matches('_'), &e);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let shown = safe_name(&format!("{}{}", prefix, e.file_name().to_string_lossy()));
-            let meta = std::fs::symlink_metadata(e.path())?;
+            let meta = match std::fs::symlink_metadata(e.path()) {
+                Ok(m) => m,
+                Err(err) => {
+                    unreadable(&mut skipped, &shown, &err);
+                    continue;
+                }
+            };
             if meta.is_dir() && depth < MAX_DEPTH {
                 todo.push((e.path(), format!("{}_", shown), depth + 1));
                 continue;
@@ -281,7 +302,13 @@ pub fn collect_results(work: &Path, results: &Path) -> Result<(Vec<ResultFile>, 
                 }
                 continue;
             }
-            let data = std::fs::read(e.path())?;
+            let data = match std::fs::read(e.path()) {
+                Ok(d) => d,
+                Err(err) => {
+                    unreadable(&mut skipped, &shown, &err);
+                    continue;
+                }
+            };
             let mut name = shown.clone();
             let mut n = 1;
             while results.join(&name).exists() {
@@ -407,6 +434,77 @@ mod tests {
             let p = sample_plan(&ev(usage(&cmd, "a.pdf", output)), 3, &readme(&cmd), &[entry("pip install conv")]).unwrap();
             assert_eq!(p.argv[3], want, "{output}");
         }
+    }
+
+    fn forced_runnable(argv: &[&str]) -> PlanEntry {
+        PlanEntry {
+            index: 0, method: "pip".into(), command: argv.join(" "), source: "README.md".into(),
+            status: Status::Runnable, reasons: vec![], notes: vec![], ecosystem: Some("python".into()),
+            argv: Some(argv.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    /// 手元の中身が要る入れ方（`-r`・`-e`・`.`）は、コンテナには何も無いので、状態が「実行できる」でも、見本の対象にしない
+    #[test]
+    fn installs_that_need_local_files_are_never_a_sample_install_even_if_marked_runnable() {
+        assert!(is_pip_install(&forced_runnable(&["pip", "install", "tinyslug"])), "対照: ふつうの入れ方は対象");
+        for argv in [
+            &["pip", "install", "-r", "requirements.txt"][..],
+            &["pip", "install", "--requirement", "requirements.txt"],
+            &["pip", "install", "-e", "."],
+            &["pip", "install", "--editable", "."],
+            &["pip", "install", "."],
+            &["pip", "install", "./pkg"],
+            &["pip", "install", ".[extra]"],
+            &["python", "-m", "pip", "install", "-r", "requirements.txt"],
+            &["uv", "pip", "install", "-e", "."],
+        ] {
+            assert!(!is_pip_install(&forced_runnable(argv)), "{argv:?}");
+        }
+    }
+
+    /// 向きを変える記号・制御文字・先頭の「.」は、見える名前では、無害な形に直す
+    #[test]
+    fn output_names_with_direction_marks_control_chars_or_a_leading_dot_are_neutralised() {
+        assert_eq!(safe_name("a\u{202e}b.txt"), "a_b.txt");
+        assert_eq!(safe_name("a\u{2066}b\u{200f}c.txt"), "a_b_c.txt");
+        assert_eq!(safe_name("a\nb\u{7}.txt"), "a_b_.txt");
+        assert_eq!(safe_name(".x.txt"), "_.x.txt");
+        assert_eq!(safe_name("a/b:c.txt"), "a_b_c.txt");
+        // 写したあとの名前も、同じ（隠しファイルにならず、拡張子の見た目を偽れない）
+        let (root, d) = work_dirs("names");
+        std::fs::write(d.work.join("a\u{202e}b.txt"), "1").unwrap();
+        std::fs::write(d.work.join(".x.txt"), "2").unwrap();
+        let (files, _) = collect_results(&d.work, &d.results).unwrap();
+        let mut names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["_.x.txt", "a_b.txt"]);
+        assert!(d.results.join("_.x.txt").is_file() && !d.results.join(".x.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 読めないファイルやフォルダが 1 つあっても、写せたものの一覧は残り、読めなかったものの名前と理由が残る
+    #[test]
+    fn an_unreadable_file_or_folder_is_skipped_with_a_reason_and_the_rest_is_still_copied() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, d) = work_dirs("unreadable");
+        std::fs::write(d.work.join("good.txt"), "ok").unwrap();
+        std::fs::write(d.work.join("secret.txt"), "no").unwrap();
+        std::fs::set_permissions(d.work.join("secret.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::create_dir_all(d.work.join("locked")).unwrap();
+        std::fs::write(d.work.join("locked/inner.txt"), "x").unwrap();
+        std::fs::set_permissions(d.work.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = collect_results(&d.work, &d.results);
+        // 後片付けのために、権限を戻す
+        std::fs::set_permissions(d.work.join("secret.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(d.work.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (files, skipped) = r.expect("読めないものが 1 つあっても、全体は失敗にしない");
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["good.txt"]);
+        assert!(skipped.iter().any(|s| s.starts_with("secret.txt") && (s.contains("読めませんでした") || s.contains("could not be read"))), "{skipped:?}");
+        assert!(skipped.iter().any(|s| s.starts_with("locked") && (s.contains("読めませんでした") || s.contains("could not be read"))), "{skipped:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+        // 作業フォルダ自体が読めないときは、失敗にする
+        assert!(collect_results(Path::new("/no/such/work/dir"), Path::new("/tmp")).is_err());
     }
 
     fn work_dirs(tag: &str) -> (PathBuf, SampleDirs) {

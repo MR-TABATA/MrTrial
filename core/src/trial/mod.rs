@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod db;
+pub mod egress;
 pub mod eval;
 pub mod apple_container;
 pub mod github;

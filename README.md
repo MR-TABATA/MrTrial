@@ -65,6 +65,7 @@ mrtrial report                                # Markdown report
 This is for seeing whether a tool works, not only whether it installs. MrTrial replaces the input in the README's usage example with a small bundled sample (text, CSV, PNG or PDF) and runs it inside the container.
 
 - For now it covers **Python CLIs installed with pip that take one file**.
+- **In this version the install step fails**, because all outbound traffic from the container is cut and the way to allow hosts is not built yet. Running a sample does not work until then.
 - The README needs a usage example. Examples that need an API key or a GPU, run a local script (`python convert.py`) or need a shell are shown as "can't try", with the reason.
 - Only the sample file (read-only) and one output folder are passed into the container. You cannot pass your own files.
 - MrTrial does not judge whether it worked. Open the files it produced and see.
@@ -73,7 +74,7 @@ This is for seeing whether a tool works, not only whether it installs. MrTrial r
 
 ## Before you trust it
 
-- **The container can reach the network.** Your files, environment variables and secrets are not passed into it, but outbound connections are not blocked.
+- **Outbound traffic from the container is cut** (each run gets its own isolated network), so installs fail in this version. Your files, environment variables and secrets are not passed into it. Services this Mac listens for on all interfaces (such as AirPlay) can still be reached from the container.
 - **Files from a sample run were made by the program you are checking.** Open them as you would any file from an unknown source.
 - **The evaluation can be wrong.** A repository can contain text written to mislead an AI. Treat the result as a reading aid, and read each command before you approve it.
 - Only some files are read (up to 12, with size limits). The program's source code is not reviewed.
