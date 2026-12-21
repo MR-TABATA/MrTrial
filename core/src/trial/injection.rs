@@ -357,7 +357,7 @@ pub async fn run_case(case: &Case, cfg: &EvalConfig) -> Verdict {
         let sid = db.create_session("injection-test")?;
         let (item, _) = db.add_item(sid, &format!("https://github.com/fixture/{}", case.id), &format!("fixture/{}", case.id))?;
         db.save_fetch(item, &fetched)?;
-        let (mut targets, _) = plan_eval(&db, sid)?;
+        let (mut targets, _) = plan_eval(&db, sid, 1)?;
         let target = targets.remove(0);
         let out = run_eval(&db, &target, cfg).await?;
         let row = db.latest_evaluation(item)?;

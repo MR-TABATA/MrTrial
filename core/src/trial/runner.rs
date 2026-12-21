@@ -9,7 +9,7 @@
 //! このモジュールの関数は、LLM を呼ぶ。呼ぶのは `mrtrial eval`（確認のあと）だけ。
 
 use super::db::{ItemRow, NewEvaluation, TryDb};
-use super::eval::{evaluation_json_schema, parse_evaluation, verify_quotes, Evaluation, EVAL_SCHEMA_VERSION};
+use super::eval::{evaluation_json_schema_for, parse_evaluation, schema_version_for, verify_quotes, Evaluation};
 use crate::ai_runner::{run_capture, EnvMode, RunOptions, StdinMode, TempWorkdir};
 use anyhow::{anyhow, bail, Result};
 use std::time::{Duration, Instant};
@@ -57,9 +57,12 @@ pub struct EvalTarget {
     pub fetch_id: i64,
     pub prompt: String,
     pub prompt_hash: String,
+    /// 評価の深さ（1＝評価 1、2＝評価 2）。結果を、この深さで保存する
+    pub depth: i64,
 }
 
-pub fn build_eval_args(cfg: &EvalConfig) -> Vec<String> {
+/// `claude -p` の引数。`depth` は評価の深さ（スキーマが、評価 2 だけ `components` を持つ）
+pub fn build_eval_args(cfg: &EvalConfig, depth: i64) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     a.push("-p".into());
     a.push(INSTRUCTION.into());
@@ -76,7 +79,7 @@ pub fn build_eval_args(cfg: &EvalConfig) -> Vec<String> {
         .map(String::from),
     );
     a.push("--json-schema".into());
-    a.push(evaluation_json_schema().to_string());
+    a.push(evaluation_json_schema_for(depth).to_string());
     a.push("--bare".into());
     if let Some(m) = &cfg.model {
         a.push("--model".into());
@@ -190,7 +193,7 @@ pub async fn run_eval(db: &TryDb, t: &EvalTarget, cfg: &EvalConfig) -> Result<Ev
         timeout: Some(cfg.timeout),
         own_process_group: true,
     };
-    let args = build_eval_args(cfg);
+    let args = build_eval_args(cfg, t.depth);
     let started = Instant::now();
     let run = run_capture(&cfg.program, &args, &opts).await;
     let wall_ms = started.elapsed().as_millis() as i64;
@@ -202,12 +205,12 @@ pub async fn run_eval(db: &TryDb, t: &EvalTarget, cfg: &EvalConfig) -> Result<Ev
             let files = db.fetch_files(t.fetch_id)?;
             let quote_failures = verify_quotes(&r.evaluation, &files).iter().filter(|c| !c.ok).count();
             let level = r.evaluation.injection.level.as_str();
-            db.add_evaluation(&NewEvaluation { depth: 1,
+            db.add_evaluation(&NewEvaluation { depth: t.depth,
                 item_id: t.item.id,
                 fetch_id: t.fetch_id,
                 model: &model,
                 prompt_hash: &t.prompt_hash,
-                schema_version: EVAL_SCHEMA_VERSION,
+                schema_version: schema_version_for(t.depth),
                 result_json: Some(&r.structured_json),
                 injection_level: Some(level),
                 duration_ms: Some(wall_ms),
@@ -226,12 +229,12 @@ pub async fn run_eval(db: &TryDb, t: &EvalTarget, cfg: &EvalConfig) -> Result<Ev
         }
         Err(e) => {
             let msg = snippet(&format!("{:#}", e), 1000);
-            db.add_evaluation(&NewEvaluation { depth: 1,
+            db.add_evaluation(&NewEvaluation { depth: t.depth,
                 item_id: t.item.id,
                 fetch_id: t.fetch_id,
                 model: &model,
                 prompt_hash: &t.prompt_hash,
-                schema_version: EVAL_SCHEMA_VERSION,
+                schema_version: schema_version_for(t.depth),
                 result_json: None,
                 injection_level: None,
                 duration_ms: Some(wall_ms),
@@ -308,14 +311,33 @@ mod tests {
         let sid = db.create_session("").unwrap();
         let (item, _) = db.add_item(sid, &repo.canonical_url(), &repo.full_name()).unwrap();
         db.save_fetch(item, &fetch_repo(&http, &repo, &Limits::default()).unwrap()).unwrap();
-        let (mut targets, _) = plan_eval(&db, sid).unwrap();
+        let (mut targets, _) = plan_eval(&db, sid, 1).unwrap();
+        (db, targets.remove(0))
+    }
+
+    /// 評価 2 の対象（評価 2 の上限で取った取得から作る。`skills/a/SKILL.md` を含む）
+    fn setup_target_depth_2() -> (TryDb, EvalTarget) {
+        let db = TryDb::open_in_memory().unwrap();
+        let (mut http, repo) = fake_repo();
+        let base = "https://api.github.com/repos/o/r";
+        let sha = crate::trial::github::tests::SHA;
+        let tree = r#"{"truncated":false,"tree":[
+            {"path":"README.md","type":"blob","size":20},
+            {"path":"skills/a/SKILL.md","type":"blob","size":16}
+        ]}"#;
+        http.routes.insert(format!("{}/git/trees/{}?recursive=1", base, sha), (200, tree.as_bytes().to_vec()));
+        http.routes.insert(format!("{}/contents/skills/a/SKILL.md?ref={}", base, sha), (200, b"---\nname: a\n---".to_vec()));
+        let sid = db.create_session("").unwrap();
+        let (item, _) = db.add_item(sid, &repo.canonical_url(), &repo.full_name()).unwrap();
+        db.save_fetch_with(item, &fetch_repo(&http, &repo, &Limits::depth2()).unwrap(), true).unwrap();
+        let (mut targets, _) = plan_eval(&db, sid, 2).unwrap();
         (db, targets.remove(0))
     }
 
     #[test]
     fn args_are_isolated_and_prompt_is_not_in_argv() {
         let cfg = EvalConfig { model: Some("sonnet".into()), max_budget_usd: Some(0.5), ..EvalConfig::default() };
-        let a = build_eval_args(&cfg);
+        let a = build_eval_args(&cfg, 1);
         assert_eq!(a[0], "-p");
         assert_eq!(a[1], INSTRUCTION);
         let i = a.iter().position(|x| x == "--tools").unwrap();
@@ -332,7 +354,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--max-budget-usd" && w[1] == "0.5"));
         assert!(a.iter().any(|x| x == "--bare"));
         assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
-        assert!(!build_eval_args(&EvalConfig::default()).iter().any(|x| x == "--model"));
+        assert!(!build_eval_args(&EvalConfig::default(), 1).iter().any(|x| x == "--model"));
     }
 
     #[test]
@@ -428,6 +450,48 @@ mod tests {
         assert!(env.contains("PATH="));
     }
 
+    /// 評価 2: 評価 2 の取得を、評価 2 のスキーマ（`components` つき）で評価し、結果を、深さ 2・スキーマ版 4 で保存する。足すものの名前を作ると、照合で見つかる
+    #[tokio::test]
+    async fn run_eval_depth_2_saves_depth_schema_version_and_checks_components() {
+        let (db, target) = setup_target_depth_2();
+        let item = target.item.id;
+        assert_eq!(target.depth, 2);
+        assert!(target.prompt.contains("skills/a/SKILL.md") && target.prompt.contains("`components`"));
+
+        let mut structured = good_structured("# demo");
+        structured["components"] = json!([
+            {"kind": "skill", "name": "a", "source": "skills/a/SKILL.md", "quote": "name: a"},
+            {"kind": "skill", "name": "ghost", "source": "skills/a/SKILL.md", "quote": "name: ghost"}
+        ]);
+        let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake").unwrap();
+        let program = write_fake_claude(dir.path(), &envelope(structured), 0);
+        let cfg = EvalConfig { program, model: Some("m".into()), timeout: Duration::from_secs(20), ..EvalConfig::default() };
+        let out = run_eval(&db, &target, &cfg).await.unwrap();
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.quote_failures, 1, "作った名前（ghost）だけが、照合で見つかる");
+        let row = db.latest_evaluation(item).unwrap().unwrap();
+        assert_eq!((row.depth, row.schema_version), (2, 4));
+        assert_eq!(row.fetch_id, target.fetch_id);
+        let ev = parse_evaluation(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(ev.components.len(), 2);
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        assert!(args.contains("components"), "評価 2 のスキーマを渡す");
+    }
+
+    /// 評価 1 は、今までどおり: スキーマに `components` が無く、深さ 1・版 3 で保存する
+    #[tokio::test]
+    async fn run_eval_depth_1_keeps_schema_version_3_and_no_components_in_the_schema() {
+        let (db, target) = setup_target();
+        assert_eq!(target.depth, 1);
+        let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake").unwrap();
+        let program = write_fake_claude(dir.path(), &envelope(good_structured("# demo")), 0);
+        let cfg = EvalConfig { program, timeout: Duration::from_secs(20), ..EvalConfig::default() };
+        assert!(run_eval(&db, &target, &cfg).await.unwrap().ok);
+        let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
+        assert_eq!((row.depth, row.schema_version), (1, 3));
+        assert!(!std::fs::read_to_string(dir.path().join("args.txt")).unwrap().contains("components"));
+    }
+
     #[tokio::test]
     async fn run_eval_failures_are_recorded_and_do_not_mark_evaluated() {
         for (label, stdout_text, code) in [
@@ -447,6 +511,44 @@ mod tests {
             assert!(!row.ok && row.result_json.is_none(), "{label}");
             assert_eq!(db.get_item(target.item.id).unwrap().unwrap().status, "fetched", "{label}");
         }
+    }
+
+    /// 評価 2 が失敗しても、記録は、深さ 2・スキーマ版 4 のまま残る（評価 1 の失敗として並ばない）。失敗の種類ごとに確かめる
+    #[tokio::test]
+    async fn a_failed_depth_2_evaluation_is_recorded_with_depth_2_and_schema_version_4() {
+        for (label, stdout_text, code) in [
+            ("非 JSON", "plain text".to_string(), 0),
+            ("structured_output 無し", json!({"type":"result","subtype":"success","result":"x"}).to_string(), 0),
+            ("異常終了", String::new(), 1),
+            ("エラー結果", json!({"type":"result","subtype":"error_max_turns","is_error":true}).to_string(), 0),
+        ] {
+            let (db, target) = setup_target_depth_2();
+            let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake").unwrap();
+            let program = write_fake_claude(dir.path(), &stdout_text, code);
+            let cfg = EvalConfig { program, timeout: Duration::from_secs(20), ..EvalConfig::default() };
+            let out = run_eval(&db, &target, &cfg).await.unwrap();
+            assert!(!out.ok, "{label}");
+            let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
+            assert!(!row.ok && row.result_json.is_none(), "{label}");
+            assert_eq!((row.depth, row.schema_version), (2, 4), "{label}: 失敗でも、深さと版は、評価 2 のもの");
+            assert_eq!(row.fetch_id, target.fetch_id, "{label}");
+        }
+        // 実行ファイルが無い・時間切れ（子を動かせない失敗）も、同じ
+        let (db, target) = setup_target_depth_2();
+        let cfg = EvalConfig { program: "/no/such/claude".into(), timeout: Duration::from_secs(5), ..EvalConfig::default() };
+        assert!(!run_eval(&db, &target, &cfg).await.unwrap().ok);
+        let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
+        assert_eq!((row.ok, row.depth, row.schema_version), (false, 2, 4), "実行ファイルが無い");
+        let (db, target) = setup_target_depth_2();
+        let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake").unwrap();
+        let program = write_fake_claude(dir.path(), "", 0);
+        std::fs::write(&program, "#!/bin/sh\nsleep 5\n").unwrap();
+        let cfg = EvalConfig { program, timeout: Duration::from_millis(300), ..EvalConfig::default() };
+        assert!(!run_eval(&db, &target, &cfg).await.unwrap().ok);
+        let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
+        assert_eq!((row.ok, row.depth, row.schema_version), (false, 2, 4), "時間切れ");
+        // 失敗の評価 2 のあとも、評価 1 の取得・評価は、別のまま
+        assert!(db.latest_fetch_at_depth(target.item.id, 1).unwrap().is_none());
     }
 
     #[tokio::test]

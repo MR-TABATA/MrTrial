@@ -218,6 +218,9 @@ pub struct FetchMeta {
     /// 前の版の記録には、無い
     #[serde(default)]
     pub topics: Vec<String>,
+    /// 評価 2 の上限（設定・説明のファイルを必ず読む）で取った取得。前の版の記録には無い（＝評価 1 の取得）
+    #[serde(default)]
+    pub required_reads: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -585,12 +588,18 @@ impl TryDb {
 
     /// 取得の結果を保存する（ファイルの中身も）。品目の状態を `fetched` にする。
     pub fn save_fetch(&self, item_id: i64, r: &FetchResult) -> Result<i64> {
+        self.save_fetch_with(item_id, r, false)
+    }
+
+    /// 取得を保存する。`required_reads` は、評価 2 の上限（`Limits::depth2()`）で取ったもの。評価 1 の取得と区別して残す
+    pub fn save_fetch_with(&self, item_id: i64, r: &FetchResult, required_reads: bool) -> Result<i64> {
         let meta = FetchMeta {
             tree_truncated: r.tree_truncated,
             skipped: r.skipped.clone(),
             listing: r.listing.clone(),
             listing_total: r.listing_total,
             topics: r.topics.clone(),
+            required_reads,
         };
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -661,6 +670,16 @@ impl TryDb {
 
     pub fn latest_fetch(&self, item_id: i64) -> Result<Option<FetchRow>> {
         self.query_fetch("item_id = ?1 ORDER BY id DESC LIMIT 1", item_id)
+    }
+
+    /// 評価の深さに合う、最新の取得。深さ 2 は、評価 2 の上限で取ったもの（`required_reads`）、深さ 1 は、それ以外（前の版の記録を含む）。
+    /// 評価 1 が、評価 2 の取得（40 件）を読まないように、区別する
+    pub fn latest_fetch_at_depth(&self, item_id: i64, depth: i64) -> Result<Option<FetchRow>> {
+        let want = if depth >= 2 { 1 } else { 0 };
+        self.query_fetch(
+            &format!("item_id = ?1 AND COALESCE(json_extract(meta_json, '$.required_reads'), 0) = {want} ORDER BY id DESC LIMIT 1"),
+            item_id,
+        )
     }
 
     pub fn fetch_by_id(&self, fetch_id: i64) -> Result<Option<FetchRow>> {
@@ -1314,6 +1333,27 @@ mod tests {
         assert_eq!(db.latest_ok_evaluation(item).unwrap().unwrap().depth, 2);
         let h = db.history("o/r").unwrap();
         assert_eq!(h.iter().map(|(_, e)| (e.version, e.depth)).collect::<Vec<_>>(), vec![(2, 2), (1, 1)]);
+    }
+
+    /// 取得は、評価の深さで区別する。評価 1 は評価 2 の取得を読まず、評価 2 は評価 2 の取得だけを読む。前の版の記録（印なし）は、評価 1
+    #[test]
+    fn the_latest_fetch_is_chosen_by_depth() {
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_none());
+        let d1_old = db.save_fetch(item, &fetched()).unwrap();
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none(), "評価 2 の取得が無ければ、無い");
+        let d2 = db.save_fetch_with(item, &fetched(), true).unwrap();
+        let d1_new = db.save_fetch(item, &fetched()).unwrap();
+        assert_eq!(db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id, d1_new);
+        assert_eq!(db.latest_fetch_at_depth(item, 2).unwrap().unwrap().id, d2);
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().unwrap().meta.required_reads);
+        assert_eq!(db.latest_fetch(item).unwrap().unwrap().id, d1_new, "最新の取得（深さを問わない）は、今までどおり");
+        // 印のない記録（前の版）は、評価 1 の取得
+        db.raw().execute("UPDATE fetches SET meta_json = json_remove(meta_json, '$.required_reads') WHERE id = ?1", [d2]).unwrap();
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none());
+        assert!(!db.fetch_by_id(d1_old).unwrap().unwrap().meta.required_reads);
     }
 
     #[test]

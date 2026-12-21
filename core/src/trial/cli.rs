@@ -939,18 +939,20 @@ fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, 
     Ok(())
 }
 
-pub fn plan_eval(db: &TryDb, session_id: i64) -> Result<(Vec<EvalTarget>, Vec<ItemRow>)> {
+/// 評価の対象を決める。`depth` は評価の深さ（1＝評価 1、2＝評価 2）。その深さに合う、最新の取得を使う（評価 2 の取得が無い品目は、取得が無いものとして返す）
+pub fn plan_eval(db: &TryDb, session_id: i64, depth: i64) -> Result<(Vec<EvalTarget>, Vec<ItemRow>)> {
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     let mut targets = Vec::new();
     let mut not_fetched = Vec::new();
     for item in db.list_items(session_id)? {
-        let Some(f) = db.latest_fetch(item.id)? else {
+        let Some(f) = db.latest_fetch_at_depth(item.id, depth)? else {
             not_fetched.push(item);
             continue;
         };
         let files = super::github::for_evaluation(&db.fetch_files(f.id)?);
         let prompt = build_prompt(
             &PromptInput {
+                depth,
                 repo: &item.repo,
                 ref_sha: &f.ref_sha,
                 description: f.description.as_deref(),
@@ -969,7 +971,7 @@ pub fn plan_eval(db: &TryDb, session_id: i64) -> Result<(Vec<EvalTarget>, Vec<It
             .collect::<Vec<_>>()
             .join("\n");
         let prompt_hash = fnv1a_hex(&stable);
-        targets.push(EvalTarget { item, fetch_id: f.id, prompt, prompt_hash });
+        targets.push(EvalTarget { item, fetch_id: f.id, prompt, prompt_hash, depth });
     }
     Ok((targets, not_fetched))
 }
@@ -1006,7 +1008,7 @@ fn tty_confirm(message: &str) -> Result<bool> {
 
 pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<()> {
     let sid = resolve_session(db, o.session)?;
-    let (mut targets, mut not_fetched) = plan_eval(db, sid)?;
+    let (mut targets, mut not_fetched) = plan_eval(db, sid, 1)?;
     if let Some(id) = o.item {
         targets.retain(|t| t.item.id == id);
         not_fetched.retain(|i| i.id == id);
@@ -1612,6 +1614,8 @@ pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
                 evaluation = serde_json::json!({
                     "sample": sample,
                     "version": row.version, "created_at": row.created_at, "model": row.model,
+                    "depth": row.depth,
+                    "components": ev.components.iter().map(|c| serde_json::json!({"kind": sanitize_for_terminal(&c.kind), "name": sanitize_for_terminal(&c.name), "source": sanitize_for_terminal(&c.source)})).collect::<Vec<_>>(),
                     "cost_usd": row.cost_usd, "duration_ms": row.duration_ms,
                     "kind": kind_label(ev.kind), "summary": ev.summary,
                     "features": short_items(&ev.features, 5), "start_needs": short_items(&ev.start_needs, 3), "platforms": short_items(&ev.platforms, 6),
@@ -1813,6 +1817,13 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
                         writeln!(details, "**{}**: {}\n", title, short_items(items, 6).iter().map(|x| md_text(x)).collect::<Vec<_>>().join(crate::tr!(" ／ ", " / ")))?;
                     }
                 }
+                if !ev.components.is_empty() {
+                    writeln!(details, "{}", crate::tf!("**足すもの（読んだファイルから・{} 件）**:", "**Components (from the files read, {})**:", ev.components.len()))?;
+                    for c in &ev.components {
+                        writeln!(details, "- {} `{}`（{}）", md_text(&c.kind), md_text(&c.name), md_text(&c.source))?;
+                    }
+                    writeln!(details)?;
+                }
                 let eval_files = db.fetch_files(e.fetch_id)?;
                 let checks = verify_quotes(&ev, &eval_files);
                 let bad: Vec<_> = checks.iter().filter(|c| !c.ok).collect();
@@ -1972,13 +1983,41 @@ mod tests {
         }
     }
 
+    /// 評価の対象は、評価の深さに合う取得から作る。評価 2 の取得が無い品目は、「取得が無い」ものとして返す。対象には、深さを持たせる
+    #[test]
+    fn plan_eval_uses_the_fetch_that_matches_the_depth() {
+        let (db, sid, _) = setup();
+        let (d1, nf1) = plan_eval(&db, sid, 1).unwrap();
+        assert_eq!((d1.len(), nf1.len(), d1[0].depth), (1, 0, 1));
+        let (d2, nf2) = plan_eval(&db, sid, 2).unwrap();
+        assert!(d2.is_empty(), "評価 2 の取得が無い");
+        assert_eq!(nf2.len(), 1);
+        // 評価 2 の取得を足すと、評価 2 はそれを使い、評価 1 は、前の取得のまま
+        let item = d1[0].item.id;
+        let first = db.latest_fetch(item).unwrap().unwrap();
+        let files = db.fetch_files(first.id).unwrap();
+        let fr = super::super::github::FetchResult {
+            owner: "o".into(), repo: "r".into(), default_branch: first.default_branch.clone(), ref_sha: first.ref_sha.clone(),
+            description: None, license: None, topics: vec![], tree_truncated: false, truncated: false,
+            files: files.into_iter().chain([super::super::github::FetchedFile { path: "skills/a/SKILL.md".into(), bytes: 5, content: "skill".into() }]).collect(),
+            skipped: vec![], listing: vec![], listing_total: 0,
+        };
+        let second = db.save_fetch_with(item, &fr, true).unwrap();
+        let (d2, _) = plan_eval(&db, sid, 2).unwrap();
+        assert_eq!((d2.len(), d2[0].fetch_id, d2[0].depth), (1, second, 2));
+        assert!(d2[0].prompt.contains("skills/a/SKILL.md"));
+        let (d1, _) = plan_eval(&db, sid, 1).unwrap();
+        assert_eq!(d1[0].fetch_id, first.id);
+        assert!(!d1[0].prompt.contains("skills/a/SKILL.md"));
+    }
+
     #[tokio::test]
     async fn eval_dry_run_never_asks_or_calls_and_shows_prompt() {
         let (db, sid, _) = setup();
         let never = |_: &str| -> Result<bool> { panic!("--dry-run で確認を求めない") };
         // 存在しない実行ファイルを指定しても、--dry-run は何も呼ばない
         cmd_eval(&db, &opts(Some(sid), true, false, "/no/such/claude"), &never).await.unwrap();
-        let (targets, not_fetched) = plan_eval(&db, sid).unwrap();
+        let (targets, not_fetched) = plan_eval(&db, sid, 1).unwrap();
         assert_eq!(targets.len(), 1);
         assert!(not_fetched.is_empty());
         assert!(targets[0].prompt.contains("# demo"));
@@ -2021,8 +2060,8 @@ mod tests {
     #[test]
     fn prompt_hash_is_stable_across_boundary_changes() {
         let (db, sid, _) = setup();
-        let (a, _) = plan_eval(&db, sid).unwrap();
-        let (b, _) = plan_eval(&db, sid).unwrap();
+        let (a, _) = plan_eval(&db, sid, 1).unwrap();
+        let (b, _) = plan_eval(&db, sid, 1).unwrap();
         assert_eq!(a[0].prompt_hash, b[0].prompt_hash);
     }
 
@@ -2218,7 +2257,7 @@ mod tests {
     fn the_display_only_readme_is_never_sent_to_the_evaluation() {
         let (db, sid, item, _fid) = seeded_without_evaluation();
         save_readmes(&db, item, &[("README.md", "ORIGINAL-TEXT"), ("README.ja.md", "DISPLAY-ONLY-TEXT")]);
-        let (targets, _) = plan_eval(&db, sid).unwrap();
+        let (targets, _) = plan_eval(&db, sid, 1).unwrap();
         assert!(targets[0].prompt.contains("ORIGINAL-TEXT"));
         // ファイル一覧には名前が載る。本文は送らない
         assert!(!targets[0].prompt.contains("DISPLAY-ONLY-TEXT") && !targets[0].prompt.contains("## FILE: README.ja.md"));
@@ -2294,6 +2333,37 @@ mod tests {
             assert!(!live.contains(bad), "{bad}: {md}");
         }
         assert!(md.contains("evil.invalid"), "文章そのものは、読める形で残る");
+    }
+
+    /// 評価 2 の足すもの: `report` に一覧が出る（外の文字列は、画像・リンク・HTML にならない）。引用を確認できないものは、根拠の確認の欄に出る。窓用の JSON には、深さと一覧が入る
+    #[test]
+    fn components_are_shown_in_the_report_and_the_item_json_and_unverified_ones_are_flagged() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        let evil = "![x](https://evil.invalid/a.png) <img src=x>";
+        let ev = serde_json::json!({
+            "summary": "s", "kind": "plugin", "features": [], "start_needs": [], "platforms": [],
+            "install": [], "requires": {}, "risks": [],
+            "injection": {"level": "none", "findings": []}, "unknowns": [],
+            "components": [
+                {"kind": "skill", "name": evil, "source": "README.md", "quote": "demo"},
+                {"kind": "mcp_server", "name": "ghost", "source": "README.md", "quote": "this text is not in the readme"}
+            ]
+        })
+        .to_string();
+        db.add_evaluation(&NewEvaluation { depth: 2, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 4,
+            result_json: Some(&ev), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("足すもの") && md.contains("ghost"), "{md}");
+        let live = md.replace("\\!", "").replace("\\[", "").replace("\\]", "");
+        for bad in ["![", "](", "<img", "https://evil"] {
+            assert!(!live.contains(bad), "{bad}: {md}");
+        }
+        assert!(md.contains("components[1]") && !md.contains("components[0]"), "引用を確認できないのは、ghost だけ: {md}");
+        let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        let e = &v["evaluation"];
+        assert_eq!(e["depth"], 2);
+        assert_eq!(e["components"].as_array().unwrap().len(), 2);
+        assert_eq!(e["components"][1]["kind"], "mcp_server");
     }
 
     #[test]
