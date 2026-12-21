@@ -1695,7 +1695,7 @@ pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
         .list_evaluations(item.id)?
         .iter()
         .map(|r| serde_json::json!({
-            "version": r.version, "created_at": r.created_at, "ok": r.ok,
+            "version": r.version, "created_at": r.created_at, "ok": r.ok, "depth": r.depth,
             "injection_level": r.injection_level, "cost_usd": r.cost_usd, "error": r.error,
         }))
         .collect();

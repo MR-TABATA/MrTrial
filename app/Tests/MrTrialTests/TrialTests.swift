@@ -242,6 +242,67 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.evalSheet?.running, true)
     }
 
+    // 評価 2 へ進む: 取得（LLM を呼ばない）→ 予定の確認 → 確認のあとだけ LLM。深さは、最後まで 2
+    func testContinuingToDepth2FetchesFirstAndOnlyCallsTheLLMAfterConfirmation() throws {
+        let core = FakeCore(); reply(core)
+        let base = core.autoReply!
+        core.autoReply = { args in args.contains("fetch") ? (true, "取得しました") : (args.contains("--yes") ? nil : base(args)) }
+        let vm = makeVM(core)
+        vm.continueToDepth2(try item())
+        let fetch = core.calls.first(where: { $0.contains("fetch") })
+        XCTAssertNotNil(fetch)
+        XCTAssertTrue(fetch!.joined(separator: " ").contains("--depth 2"), "取得は、評価 2 の深さで")
+        XCTAssertEqual(core.count(containing: "--yes"), 0, "取得と予定の表示では、LLM を呼ばない")
+        let preview = core.calls.first(where: { $0.contains("--summary-only") })
+        XCTAssertNotNil(preview)
+        XCTAssertTrue(preview!.joined(separator: " ").contains("--depth 2"))
+        XCTAssertEqual(vm.evalSheet?.depth, 2)
+        vm.confirmEval()
+        let run = core.calls.first(where: { $0.contains("--yes") })
+        XCTAssertNotNil(run)
+        XCTAssertTrue(run!.joined(separator: " ").contains("--depth 2"), "確認のあとの評価も、深さ 2")
+        XCTAssertEqual(core.count(containing: "--yes"), 1)
+    }
+
+    // 取得に失敗したら、評価の予定へ進まず、失敗を出す
+    func testDepth2FetchFailureStopsBeforeThePlan() throws {
+        let core = FakeCore(); reply(core)
+        let base = core.autoReply!
+        core.autoReply = { args in args.contains("fetch") ? (false, "boom") : base(args) }
+        let vm = makeVM(core)
+        vm.continueToDepth2(try item())
+        XCTAssertNil(vm.evalSheet)
+        XCTAssertNotNil(vm.banner)
+        XCTAssertEqual(core.count(containing: "--summary-only"), 0)
+        XCTAssertEqual(core.count(containing: "--yes"), 0)
+    }
+
+    // 評価 1 は、今までどおり、深さを指定しない
+    func testDepth1EvalNeverPassesADepth() throws {
+        let core = FakeCore(); reply(core)
+        let vm = makeVM(core)
+        vm.prepareEval(try item())
+        vm.confirmEval()
+        XCTAssertEqual(core.count(containing: "--depth"), 0)
+        XCTAssertEqual(vm.evalSheet?.depth, 1)
+    }
+
+    // core の JSON の、評価の深さ・足すもの・読んでいないファイルを、窓が読める。古い core（フィールドなし）は、評価 1 として読む
+    func testDetailDecodesDepthComponentsAndUnreadFiles() throws {
+        let old = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.utf8))
+        XCTAssertEqual(old.evaluation?.isDepth2, false)
+        XCTAssertNil(old.evaluation?.components)
+        XCTAssertNil(old.evaluation?.unread_config_files)
+        let d2 = showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":2,"components":[{"kind":"skill","name":"a","source":"skills/a/SKILL.md","quote":"q"}],"#)
+        let two = try JSONDecoder().decode(TrialDetail.self, from: Data(d2.utf8))
+        XCTAssertEqual(two.evaluation?.isDepth2, true)
+        XCTAssertEqual(two.evaluation?.components?.map { $0.name }, ["a"])
+        let d1 = showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":1,"unread_config_files":[".mcp.json","skills/a/SKILL.md"],"#)
+        let one = try JSONDecoder().decode(TrialDetail.self, from: Data(d1.utf8))
+        XCTAssertEqual(one.evaluation?.isDepth2, false)
+        XCTAssertEqual(one.evaluation?.unread_config_files, [".mcp.json", "skills/a/SKILL.md"])
+    }
+
     func testConfirmWithoutASheetDoesNothing() {
         let core = FakeCore(); reply(core)
         makeVM(core).confirmEval()

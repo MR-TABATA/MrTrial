@@ -99,6 +99,19 @@ struct TrialDetail: Decodable {
         let requires: Requires
         let unknowns: [String]
         let plan: [Plan]
+        /// 評価の深さ（1＝README が中心、2＝設定・説明のファイルも読んだ）。古い core には無い（＝1）
+        let depth: Int?
+        /// 評価 2 の、足すもの（スキル・コマンド・エージェント・フック・MCP サーバー）。評価 1・古い core には無い
+        struct Component: Decodable, Identifiable {
+            let kind: String
+            let name: String
+            let source: String
+            var id: String { "\(kind)|\(name)|\(source)" }
+        }
+        let components: [Component]?
+        /// 評価 1 の結果で、一覧にあるのに読んでいない設定・説明のファイル。古い core には無い
+        let unread_config_files: [String]?
+        var isDepth2: Bool { (depth ?? 1) >= 2 }
     }
     struct History: Decodable, Identifiable {
         let version: Int
@@ -107,6 +120,8 @@ struct TrialDetail: Decodable {
         let injection_level: String?
         let cost_usd: Double?
         let error: String?
+        /// 評価の深さ（古い core には無い＝1）
+        let depth: Int?
         var id: Int { version }
     }
     /// 隔離での実行の記録（新しい順）。サーバー型も含む

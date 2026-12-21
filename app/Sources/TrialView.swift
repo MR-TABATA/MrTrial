@@ -279,7 +279,7 @@ struct TrialDetailPane: View {
                 }
                 .buttonStyle(TrialButtonStyle(tone: .secondary))
                 .help(tr("GitHub の API で、README・設定ファイルなどを読み取って、手元に保存します（読み取りだけ。実行はしません）", "Reads the README and setup files through the GitHub API and saves them locally (read only; nothing is run)"))
-                Button(action: { vm.prepareEval(item) }) {
+                Button(action: { vm.prepareEval(item, depth: (vm.detail?.evaluation?.isDepth2 ?? false) ? 2 : 1) }) {
                     Label(item.status == "evaluated" ? tr("再評価", "Re-evaluate") : tr("評価", "Evaluate"), systemImage: "sparkles")
                 }
                 .buttonStyle(TrialButtonStyle(tone: .secondary))
@@ -311,6 +311,7 @@ struct TrialDetailPane: View {
                 note(tr("評価のあとに、取得し直しています。下の内容は、評価に使った取得のものです。", "Fetched again after this evaluation. The content below is what the evaluation used."))
             }
             whatItDoes(item, ev)
+            depthSection(item, ev)
             containerSection(item, d, ev)
             riskSection(item, d, ev)
             moreSection(item, ev)
@@ -800,9 +801,43 @@ struct TrialDetailPane: View {
     private func historySection(_ h: [TrialDetail.History]) -> some View {
         section(tr("評価の履歴", "Evaluation history")) {
             ForEach(h) { r in
-                Text(tr("版 \(r.version)・\(r.created_at)・\(r.ok ? "成功" : "失敗")\(r.injection_level.map { "・injection: \($0)" } ?? "")\(r.cost_usd.map { "・\($0) USD" } ?? "")", "v\(r.version) · \(r.created_at) · \(r.ok ? "OK" : "Failed")\(r.injection_level.map { " · injection: \($0)" } ?? "")\(r.cost_usd.map { " · \($0) USD" } ?? "")"))
+                Text(tr("版 \(r.version)\((r.depth ?? 1) >= 2 ? "（評価 2）" : "")・\(r.created_at)・\(r.ok ? "成功" : "失敗")\(r.injection_level.map { "・injection: \($0)" } ?? "")\(r.cost_usd.map { "・\($0) USD" } ?? "")", "v\(r.version)\((r.depth ?? 1) >= 2 ? " (evaluation 2)" : "") · \(r.created_at) · \(r.ok ? "OK" : "Failed")\(r.injection_level.map { " · injection: \($0)" } ?? "")\(r.cost_usd.map { " · \($0) USD" } ?? "")"))
                     .font(.ui(11, design: .monospaced))
                     .foregroundColor(r.ok ? .secondary : TrialTheme.danger)
+            }
+        }
+    }
+
+    // MARK: 評価の深さ（評価 1 から評価 2 へ進む・評価 2 の足すもの）
+
+    /// 評価 2 の結果: 何を読んだ評価かと、足すものの一覧。評価 1 の結果: 読んでいない設定・説明のファイルがあるときだけ、評価 2 へ進む操作
+    @ViewBuilder
+    private func depthSection(_ item: TrialListItem, _ ev: TrialDetail.Evaluation) -> some View {
+        if ev.isDepth2 {
+            note(tr("評価 2: README に加えて、設定・説明のファイル（スキル・コマンド・エージェント・MCP サーバーなど）も読んだ評価です。コードは読んでいません。", "Evaluation 2: besides the README, it also read the settings and description files (skills, commands, agents, MCP servers…). Code was not read."))
+            if let cs = ev.components, !cs.isEmpty {
+                disclosure("\(item.item_id)-components", tr("足すもの（読んだファイルから・\(cs.count) 件）", "What it adds (from the files read, \(cs.count))")) {
+                    ForEach(cs) { c in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(c.kind).font(.ui(11, design: .monospaced)).foregroundColor(.secondary)
+                            Text(c.name).font(.ui(12.5, weight: .medium)).textSelection(.enabled)
+                            Text(c.source).font(.ui(11, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        } else if let unread = ev.unread_config_files, !unread.isEmpty {
+            card(tr("まだ読んでいない設定・説明のファイル（\(unread.count) 件）", "Settings and description files not read yet (\(unread.count))"), outlined: true) {
+                Text(tr("この評価は README が中心で、次のファイルは読んでいません。", "This evaluation is README-centred and did not read these files."))
+                    .font(.ui(12)).foregroundColor(.secondary)
+                ForEach(Array(unread.prefix(5)), id: \.self) { Text($0).font(.ui(11, design: .monospaced)).textSelection(.enabled) }
+                if unread.count > 5 { Text(tr("ほか \(unread.count - 5) 件", "and \(unread.count - 5) more")).font(.ui(11)).foregroundColor(.secondary) }
+                Button(action: { vm.continueToDepth2(item) }) {
+                    Label(tr("設定・説明ファイルも読んで評価する（評価 2）", "Evaluate with the settings and description files (evaluation 2)"), systemImage: "doc.text.magnifyingglass")
+                }
+                .buttonStyle(TrialButtonStyle(tone: .secondary))
+                .disabled(vm.isBusy)
+                .help(tr("GitHub から設定・説明のファイルを読み取り（LLM は呼びません）、評価の予定を出します。LLM を呼ぶのは、予定を確認したあとだけです。コードは読みません", "Reads the settings and description files from GitHub (no LLM call), then shows the plan. The LLM is called only after you confirm. Code is not read"))
             }
         }
     }
@@ -1079,7 +1114,7 @@ struct EvalConfirmView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(tr("評価の確認：\(sheet.item.repo)", "Confirm evaluation: \(sheet.item.repo)")).font(.ui(14, weight: .semibold))
+            Text(sheet.depth >= 2 ? tr("評価 2 の確認：\(sheet.item.repo)", "Confirm evaluation 2: \(sheet.item.repo)") : tr("評価の確認：\(sheet.item.repo)", "Confirm evaluation: \(sheet.item.repo)")).font(.ui(14, weight: .semibold))
             if (vm.evalSheet?.running ?? false) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

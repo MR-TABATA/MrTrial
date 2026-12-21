@@ -5,6 +5,8 @@ import AppKit
 struct EvalSheet: Identifiable {
     let item: TrialListItem
     let summary: String
+    /// 評価の深さ（1＝README が中心、2＝設定・説明のファイルも読む）
+    var depth: Int = 1
     var running: Bool = false
     var id: Int { item.item_id }
 }
@@ -342,15 +344,36 @@ final class TrialViewModel: ObservableObject {
 
     // MARK: 評価（LLM を呼ぶ。確認のあとだけ）
 
+    /// 深さの指定（評価 1 は、今までどおり何も付けない）
+    private func depthArgs(_ depth: Int) -> [String] { depth >= 2 ? ["--depth", "2"] : [] }
+
+    /// 評価 1 の結果から、評価 2（設定・説明のファイルも読む）へ進む。
+    /// 評価 2 用の取得（GitHub の読み取りだけ。LLM は呼ばない）をしてから、評価の予定を出す。LLM を呼ぶのは、予定の確認のあとだけ
+    func continueToDepth2(_ item: TrialListItem) {
+        guard !isBusy else { return }
+        banner = nil
+        busy = tr("\(item.repo) の設定・説明ファイルを取得中…（GitHub から読み取ります）", "Fetching the settings and description files of \(item.repo)… (reading from GitHub)")
+        core.run(args: args(["fetch", String(item.session_id), "--item", String(item.item_id), "--depth", "2"] + readmeLangArgs)) { [weak self] ok, out in
+            guard let self = self else { return }
+            self.busy = nil
+            if !ok {
+                self.fail(tr("\(item.repo) の取得に失敗しました", "Fetching \(item.repo) failed"), full: out)
+                self.reload()
+                return
+            }
+            self.prepareEval(item, depth: 2)
+        }
+    }
+
     /// 予定だけを出す。LLM は呼ばない
-    func prepareEval(_ item: TrialListItem) {
+    func prepareEval(_ item: TrialListItem, depth: Int = 1) {
         guard !isBusy else { return }
         banner = nil
         busy = tr("評価の予定を作成中…", "Preparing the evaluation…")
-        core.run(args: args(["eval", String(item.session_id), "--item", String(item.item_id), "--summary-only"])) { [weak self] ok, out in
+        core.run(args: args(["eval", String(item.session_id), "--item", String(item.item_id)] + depthArgs(depth) + ["--summary-only"])) { [weak self] ok, out in
             guard let self = self else { return }
             self.busy = nil
-            if ok { self.evalSheet = EvalSheet(item: item, summary: out) }
+            if ok { self.evalSheet = EvalSheet(item: item, summary: out, depth: depth) }
             else { self.fail(tr("評価の予定を作れませんでした", "Couldn't prepare the evaluation"), full: out) }
         }
     }
@@ -362,7 +385,7 @@ final class TrialViewModel: ObservableObject {
         sheet.running = true
         evalSheet = sheet
         let item = sheet.item
-        core.run(args: args(["eval", String(item.session_id), "--item", String(item.item_id), "--yes"])) { [weak self] ok, out in
+        core.run(args: args(["eval", String(item.session_id), "--item", String(item.item_id)] + depthArgs(sheet.depth) + ["--yes"])) { [weak self] ok, out in
             guard let self = self else { return }
             self.evalSheet = nil
             if !ok { self.fail(tr("\(item.repo) の評価に失敗しました", "Evaluating \(item.repo) failed"), full: out) }
