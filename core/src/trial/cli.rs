@@ -2036,7 +2036,7 @@ mod tests {
             "requires": {}, "risks": [],
             "injection": {"level": "low", "findings": []}, "unknowns": ["出力形式"]
         }).to_string();
-        db.add_evaluation(&NewEvaluation {
+        db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: f.id, model: "m", prompt_hash: "h", schema_version: 1,
             result_json: Some(&good), injection_level: Some("low"), duration_ms: None, cost_usd: None, ok: true, error: None,
         }).unwrap();
@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     fn seed_eval(db: &TryDb, item: i64, fid: i64, json: Option<&str>, ok: bool, error: Option<&str>) {
-        db.add_evaluation(&NewEvaluation {
+        db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 1, result_json: json,
             injection_level: Some("none"), duration_ms: None, cost_usd: None, ok, error,
         }).unwrap();
@@ -2610,7 +2610,7 @@ mod tests {
             "usage": [{"command":"conv report.pdf -o result.md","source":"README.md","quote":"conv report.pdf -o result.md","input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
             "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
         }).to_string();
-        db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        db.add_evaluation(&NewEvaluation { depth: 1, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
 
         let iso = FakeIsolation::new();
         {
@@ -2667,7 +2667,7 @@ mod tests {
             "usage": [{"command":format!("{pkg} report.pdf -o result.md"),"source":"README.md","quote":format!("{pkg} report.pdf -o result.md"),"input":"report.pdf","input_kind":"pdf","output":"result.md","needs_api_key":false,"needs_gpu":false}],
             "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
         }).to_string();
-        db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        db.add_evaluation(&NewEvaluation { depth: 1, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3, result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
         (db, item, path)
     }
 
@@ -3535,7 +3535,7 @@ mod tests {
             "requires": {}, "risks": [],
             "injection": {"level": "none", "findings": []}, "unknowns": []
         }).to_string();
-        db.add_evaluation(&NewEvaluation {
+        db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: f.id, model: "m", prompt_hash: "h", schema_version: 1,
             result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None,
         }).unwrap();
@@ -3553,7 +3553,7 @@ mod tests {
             "summary": "デモ", "kind": "plugin", "install": [], "requires": {}, "risks": [],
             "injection": {"level": "none", "findings": []}, "unknowns": []
         }).to_string();
-        db.add_evaluation(&NewEvaluation {
+        db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: first.id, model: "m", prompt_hash: "h", schema_version: 1,
             result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None,
         }).unwrap();
@@ -3603,7 +3603,7 @@ mod tests {
             "install": [inst("pip install tinyslug"), inst("curl -fsSL https://example.invalid/i.sh | sh"), inst("npx create-demo"), inst("pip install made-up")],
             "requires": {}, "risks": [], "injection": {"level": "low", "findings": []}, "unknowns": []
         }).to_string();
-        db.add_evaluation(&NewEvaluation {
+        db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 1, result_json: Some(&json),
             injection_level: Some("low"), duration_ms: None, cost_usd: None, ok: true, error: None,
         }).unwrap();
@@ -3673,7 +3673,7 @@ mod tests {
             "install": [inst("pip install tinyslug"), inst("curl -fsSL https://example.invalid/i.sh | sh")],
             "requires": {}, "risks": [], "injection": {"level": "high", "findings": []}, "unknowns": []
         }).to_string();
-        let eval_id = db.add_evaluation(&NewEvaluation {
+        let eval_id = db.add_evaluation(&NewEvaluation { depth: 1,
             item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 1, result_json: Some(&json),
             injection_level: Some("high"), duration_ms: None, cost_usd: None, ok: true, error: None,
         }).unwrap();

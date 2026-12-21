@@ -202,7 +202,7 @@ pub async fn run_eval(db: &TryDb, t: &EvalTarget, cfg: &EvalConfig) -> Result<Ev
             let files = db.fetch_files(t.fetch_id)?;
             let quote_failures = verify_quotes(&r.evaluation, &files).iter().filter(|c| !c.ok).count();
             let level = r.evaluation.injection.level.as_str();
-            db.add_evaluation(&NewEvaluation {
+            db.add_evaluation(&NewEvaluation { depth: 1,
                 item_id: t.item.id,
                 fetch_id: t.fetch_id,
                 model: &model,
@@ -226,7 +226,7 @@ pub async fn run_eval(db: &TryDb, t: &EvalTarget, cfg: &EvalConfig) -> Result<Ev
         }
         Err(e) => {
             let msg = snippet(&format!("{:#}", e), 1000);
-            db.add_evaluation(&NewEvaluation {
+            db.add_evaluation(&NewEvaluation { depth: 1,
                 item_id: t.item.id,
                 fetch_id: t.fetch_id,
                 model: &model,

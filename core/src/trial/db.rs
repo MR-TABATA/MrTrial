@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// 版 8: 外向きの通信の記録。実行ごとに、押したボタンの道具（`egress_tools`・NULL なら、1 つも押していない）と、
 /// 記録の上限で落とした新しい拒否の数（`egress_dropped`）、宛先ごとの ALLOW・DENY（`run_egress`・追記のみ）
@@ -32,6 +32,10 @@ BEGIN SELECT RAISE(ABORT, 'run_egress は追記のみです'); END;
 CREATE TRIGGER run_egress_no_delete BEFORE DELETE ON run_egress
 BEGIN SELECT RAISE(ABORT, 'run_egress は追記のみです'); END;
 ";
+
+/// 版 9: 評価の深さ（`evaluations.depth`）。1＝評価 1（README が中心。今の `eval`）、2＝評価 2（評価 1 ＋ 設定・説明ファイルの必須読み）。
+/// 既存の評価は、すべて 1。`evaluations` は追記のみ（UPDATE・DELETE はトリガで拒否）だが、列の追加は、トリガに止められない
+const MIGRATION_V9: &str = "ALTER TABLE evaluations ADD COLUMN depth INTEGER NOT NULL DEFAULT 1;";
 
 /// 版 7: 見本の実行の結果（写したファイルの一覧と置き場）
 const MIGRATION_V7: &str = "ALTER TABLE runs ADD COLUMN sample_json TEXT;";
@@ -232,6 +236,8 @@ pub struct EvaluationRow {
     pub cost_usd: Option<f64>,
     pub ok: bool,
     pub error: Option<String>,
+    /// 評価の深さ。1＝評価 1（README が中心）、2＝評価 2（設定・説明ファイルの必須読みを足したもの）
+    pub depth: i64,
 }
 
 pub struct NewRun<'a> {
@@ -312,6 +318,8 @@ pub struct NewEvaluation<'a> {
     pub cost_usd: Option<f64>,
     pub ok: bool,
     pub error: Option<&'a str>,
+    /// 評価の深さ（1＝評価 1、2＝評価 2）
+    pub depth: i64,
 }
 
 fn now() -> String {
@@ -399,6 +407,12 @@ impl TryDb {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_V8)?;
             tx.execute_batch(&format!("PRAGMA user_version = {};", 8))?;
+            tx.commit()?;
+        }
+        if self.user_version()? < 9 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(MIGRATION_V9)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {};", 9))?;
             tx.commit()?;
         }
         Ok(())
@@ -881,9 +895,9 @@ impl TryDb {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO evaluations
-             (item_id, fetch_id, version, created_at, model, prompt_hash, schema_version, result_json, injection_level, duration_ms, cost_usd, ok, error)
+             (item_id, fetch_id, version, created_at, model, prompt_hash, schema_version, result_json, injection_level, duration_ms, cost_usd, ok, error, depth)
              VALUES (?1, ?2, (SELECT COALESCE(MAX(version), 0) + 1 FROM evaluations WHERE item_id = ?1),
-                     ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 e.item_id,
                 e.fetch_id,
@@ -896,7 +910,8 @@ impl TryDb {
                 e.duration_ms,
                 e.cost_usd,
                 e.ok as i64,
-                e.error
+                e.error,
+                e.depth
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -923,10 +938,11 @@ impl TryDb {
             ok: r.get::<_, i64>(11)? != 0,
             error: r.get(12)?,
             cost_usd: r.get(13)?,
+            depth: r.get(14)?,
         })
     }
 
-    const EVAL_COLS: &'static str = "e.id, e.item_id, e.fetch_id, e.version, e.created_at, e.model, e.prompt_hash, e.schema_version, e.result_json, e.injection_level, e.duration_ms, e.ok, e.error, e.cost_usd";
+    const EVAL_COLS: &'static str = "e.id, e.item_id, e.fetch_id, e.version, e.created_at, e.model, e.prompt_hash, e.schema_version, e.result_json, e.injection_level, e.duration_ms, e.ok, e.error, e.cost_usd, e.depth";
 
     /// 最後に「成功した」評価（読める結果があるもの）。あとの再評価が失敗しても、前の成功した評価は、隠れない
     pub fn latest_ok_evaluation(&self, item_id: i64) -> Result<Option<EvaluationRow>> {
@@ -996,6 +1012,7 @@ impl TryDb {
                         ok: r.get::<_, i64>(12)? != 0,
                         error: r.get(13)?,
                         cost_usd: r.get(14)?,
+                        depth: r.get(15)?,
                     },
                 ))
             })?
@@ -1021,7 +1038,7 @@ mod tests {
     }
 
     fn new_eval(item_id: i64, fetch_id: i64, ok: bool) -> NewEvaluation<'static> {
-        NewEvaluation {
+        NewEvaluation { depth: 1,
             item_id,
             fetch_id,
             model: "test-model",
@@ -1079,7 +1096,7 @@ mod tests {
         let r = a_run(&db);
         db.raw().execute_batch(
             "DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress;
-             ALTER TABLE runs DROP COLUMN egress_tools; ALTER TABLE runs DROP COLUMN egress_dropped; PRAGMA user_version = 7;",
+             ALTER TABLE runs DROP COLUMN egress_tools; ALTER TABLE runs DROP COLUMN egress_dropped; ALTER TABLE evaluations DROP COLUMN depth; PRAGMA user_version = 7;",
         ).unwrap();
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
@@ -1098,7 +1115,7 @@ mod tests {
         db.raw().execute_batch(
             "DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress;
              DROP TRIGGER runs_no_delete; DROP TRIGGER run_commands_no_update; DROP TRIGGER run_commands_no_delete;
-             DROP TABLE run_commands; DROP TABLE runs; ALTER TABLE items DROP COLUMN removed_at; DROP TABLE translations; PRAGMA user_version = 1;",
+             DROP TABLE run_commands; DROP TABLE runs; ALTER TABLE items DROP COLUMN removed_at; DROP TABLE translations; ALTER TABLE evaluations DROP COLUMN depth; PRAGMA user_version = 1;",
         ).unwrap();
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
@@ -1122,7 +1139,7 @@ mod tests {
         let (c, _) = db.add_item(s, "https://github.com/o/c", "o/c").unwrap();
         let ev = |item: i64, ok: bool, json: Option<&'static str>| {
             let fid = db.save_fetch(item, &fetched()).unwrap();
-            db.add_evaluation(&NewEvaluation { item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 1,
+            db.add_evaluation(&NewEvaluation { depth: 1, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 1,
                 result_json: json, injection_level: None, duration_ms: None, cost_usd: None, ok, error: if ok { None } else { Some("x") } }).unwrap();
         };
         ev(a, true, Some("{\"v\":1}")); // a: 版 1 成功
@@ -1242,7 +1259,7 @@ mod tests {
         // 版 3 の形に戻す（版 4 の列を落とす）
         db.raw()
             .execute_batch(
-                "ALTER TABLE runs DROP COLUMN mode; ALTER TABLE runs DROP COLUMN published_port; ALTER TABLE runs DROP COLUMN ready_ms;
+                "ALTER TABLE evaluations DROP COLUMN depth; ALTER TABLE runs DROP COLUMN mode; ALTER TABLE runs DROP COLUMN published_port; ALTER TABLE runs DROP COLUMN ready_ms;
                  ALTER TABLE runs DROP COLUMN server_log_tail; ALTER TABLE runs DROP COLUMN stop_reason; DROP TABLE translations; ALTER TABLE runs DROP COLUMN serve_container_port; ALTER TABLE runs DROP COLUMN serve_extra_json; ALTER TABLE runs DROP COLUMN sample_json;
                  DROP TRIGGER run_egress_no_update; DROP TRIGGER run_egress_no_delete; DROP TABLE run_egress; ALTER TABLE runs DROP COLUMN egress_tools; ALTER TABLE runs DROP COLUMN egress_dropped; PRAGMA user_version = 3;",
             )
@@ -1255,6 +1272,48 @@ mod tests {
         db.finish_serve(run, Some(1200), "log", "user").unwrap();
         let r = db.get_run(run).unwrap().unwrap();
         assert_eq!((r.mode.as_str(), r.published_port, r.ready_ms, r.stop_reason.as_deref()), ("serve", Some(18080), Some(1200), Some("user")));
+    }
+
+    /// 版 8 の古い DB（評価が入っている）は、移行で開き、既存の評価は depth = 1（評価 1）になる。追記のみは、移行後も守られる
+    #[test]
+    fn a_version_8_database_with_evaluations_is_upgraded_and_old_evaluations_are_depth_1() {
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        let fid = db.save_fetch(item, &fetched()).unwrap();
+        db.add_evaluation(&NewEvaluation { depth: 1, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3,
+            result_json: Some("{\"v\":1}"), injection_level: None, duration_ms: None, cost_usd: Some(0.05), ok: true, error: None }).unwrap();
+        // 版 8 の形に戻す（depth 列を落とす）
+        db.raw().execute_batch("ALTER TABLE evaluations DROP COLUMN depth; PRAGMA user_version = 8;").unwrap();
+        db.migrate().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 9);
+        let old = db.latest_evaluation(item).unwrap().unwrap();
+        assert_eq!((old.depth, old.result_json.as_deref(), old.cost_usd), (1, Some("{\"v\":1}"), Some(0.05)), "既存の評価は、そのまま・depth は 1");
+        // 追記のみは、列を足したあとも守られる
+        assert!(db.raw().execute("UPDATE evaluations SET depth = 2", []).is_err(), "UPDATE は拒否される");
+        assert!(db.raw().execute("DELETE FROM evaluations", []).is_err(), "DELETE は拒否される");
+        // 移行をもう一度呼んでも、壊れない
+        db.migrate().unwrap();
+        assert_eq!(db.list_evaluations(item).unwrap().len(), 1);
+    }
+
+    /// 評価の深さは、書いた値のまま、`latest_evaluation`・`list_evaluations`・`history` から読める
+    #[test]
+    fn the_depth_of_an_evaluation_round_trips_through_every_reader() {
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        let fid = db.save_fetch(item, &fetched()).unwrap();
+        for depth in [1, 2] {
+            db.add_evaluation(&NewEvaluation { depth, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3,
+                result_json: Some("{}"), injection_level: None, duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        }
+        let list = db.list_evaluations(item).unwrap();
+        assert_eq!(list.iter().map(|e| (e.version, e.depth)).collect::<Vec<_>>(), vec![(2, 2), (1, 1)]);
+        assert_eq!(db.latest_evaluation(item).unwrap().unwrap().depth, 2);
+        assert_eq!(db.latest_ok_evaluation(item).unwrap().unwrap().depth, 2);
+        let h = db.history("o/r").unwrap();
+        assert_eq!(h.iter().map(|(_, e)| (e.version, e.depth)).collect::<Vec<_>>(), vec![(2, 2), (1, 1)]);
     }
 
     #[test]
