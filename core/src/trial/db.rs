@@ -624,7 +624,11 @@ impl TryDb {
                 params![fetch_id, f.path, f.bytes as i64, f.content],
             )?;
         }
-        tx.execute("UPDATE items SET status = 'fetched' WHERE id = ?1", [item_id])?;
+        // 評価 2 の取得は、品目の状態を下げない（評価済みの品目を「取得済み」に戻さない）。まだ取得していない品目だけ、取得済みにする
+        tx.execute(
+            "UPDATE items SET status = 'fetched' WHERE id = ?1 AND (?2 = 0 OR status IN ('registered', 'fetch_failed'))",
+            params![item_id, required_reads as i64],
+        )?;
         tx.commit()?;
         Ok(fetch_id)
     }
@@ -1003,6 +1007,48 @@ impl TryDb {
             .optional()?)
     }
 
+    /// 「主の評価」（決めたこと 20）: 評価 2 があれば最新の評価 2、なければ最新の評価 1。
+    /// ただし、**直近の評価（深さを問わない）が失敗のときは、その失敗**を返す（`latest_evaluation` と同じ使い方: 失敗は、直近として見え、前の成功は `main_ok_evaluation` に残る）。
+    /// 古い失敗は、あとの成功を隠さない（評価 2 が 1 回失敗したあとに、評価 1 が成功したら、主は、その成功）。
+    /// 画面・`report`・計画は、これを使う。評価を今保存した直後に、その版を読むときは、`latest_evaluation`（最新）を使う
+    pub fn main_evaluation(&self, item_id: i64) -> Result<Option<EvaluationRow>> {
+        let newest = self.latest_evaluation(item_id)?;
+        Ok(match newest {
+            Some(n) if !n.ok => Some(n),
+            _ => self.main_ok_evaluation(item_id)?.or(newest),
+        })
+    }
+
+    /// 「主の評価」のうち、成功したもの（読める結果があるもの）。評価 2 の成功があれば、あとの評価 1 の成功より優先する。
+    /// 評価 2 のやり直しが失敗しても、前の成功した評価 2 は、隠れない
+    pub fn main_ok_evaluation(&self, item_id: i64) -> Result<Option<EvaluationRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM evaluations e WHERE e.item_id = ?1 AND e.ok = 1 AND e.result_json IS NOT NULL ORDER BY e.depth DESC, e.version DESC LIMIT 1",
+                    Self::EVAL_COLS
+                ),
+                [item_id],
+                Self::map_eval,
+            )
+            .optional()?)
+    }
+
+    /// 全品目分の `main_ok_evaluation`（1 回の問い合わせ）
+    pub fn main_ok_evaluations(&self) -> Result<std::collections::HashMap<i64, EvaluationRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM evaluations e WHERE e.ok = 1 AND e.result_json IS NOT NULL ORDER BY e.item_id, e.depth DESC, e.version DESC",
+            Self::EVAL_COLS
+        ))?;
+        let rows = stmt.query_map([], Self::map_eval)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            out.entry(r.item_id).or_insert(r); // 並びの先頭（その品目の主）だけを残す
+        }
+        Ok(out)
+    }
+
     /// 同じリポジトリの評価の履歴（セッションをまたぐ）。新しい順。
     pub fn history(&self, repo: &str) -> Result<Vec<(i64, EvaluationRow)>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -1354,6 +1400,61 @@ mod tests {
         db.raw().execute("UPDATE fetches SET meta_json = json_remove(meta_json, '$.required_reads') WHERE id = ?1", [d2]).unwrap();
         assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none());
         assert!(!db.fetch_by_id(d1_old).unwrap().unwrap().meta.required_reads);
+    }
+
+    /// 「主の評価」（決めたこと 20）: 評価 2 があれば最新の評価 2、なければ最新の評価 1。最新（`latest_evaluation`）は、深さを問わない
+    #[test]
+    fn the_main_evaluation_prefers_depth_2_over_a_newer_depth_1() {
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
+        let (other, _) = db.add_item(s, "https://github.com/o/other", "o/other").unwrap();
+        let fid = db.save_fetch(item, &fetched()).unwrap();
+        let fid_o = db.save_fetch(other, &fetched()).unwrap();
+        let add = |it: i64, f: i64, depth: i64, ok: bool| {
+            db.add_evaluation(&NewEvaluation { depth, item_id: it, fetch_id: f, model: "m", prompt_hash: "h", schema_version: 3,
+                result_json: if ok { Some("{}") } else { None }, injection_level: None, duration_ms: None, cost_usd: None, ok, error: if ok { None } else { Some("x") } }).unwrap();
+        };
+        assert!(db.main_evaluation(item).unwrap().is_none() && db.main_ok_evaluation(item).unwrap().is_none());
+        add(item, fid, 1, true); // 版 1
+        add(item, fid, 2, true); // 版 2（評価 2）
+        add(item, fid, 1, true); // 版 3（あとの評価 1）
+        add(other, fid_o, 1, true); // 別の品目は、評価 1 だけ
+        assert_eq!(db.latest_evaluation(item).unwrap().unwrap().version, 3, "最新は、深さを問わない");
+        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "主は、評価 2");
+        assert_eq!(db.main_ok_evaluation(item).unwrap().unwrap().version, 2);
+        add(item, fid, 2, false); // 版 4: 評価 2 のやり直しが失敗
+        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 4, "直近の失敗は、直近として見える");
+        assert_eq!(db.main_ok_evaluation(item).unwrap().unwrap().version, 2, "前の成功した評価 2 は、隠れない");
+        add(item, fid, 1, true); // 版 5: そのあとの評価 1 の成功
+        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "古い失敗（版 4）は、あとの成功を隠さない。主は、成功した評価 2");
+        // 評価 1 の成功の前に、評価 2 が失敗しただけの品目: 古い失敗は、新しい成功を隠さない
+        add(other, fid_o, 2, false); // 版 2: 評価 2 が失敗
+        assert!(!db.main_evaluation(other).unwrap().unwrap().ok, "直近が失敗なら、その失敗が見える");
+        assert_eq!(db.main_ok_evaluation(other).unwrap().unwrap().version, 1, "成功した評価 1 は、残る");
+        add(other, fid_o, 1, true); // 版 3: 評価 1 を取り直して成功
+        let m = db.main_evaluation(other).unwrap().unwrap();
+        assert_eq!((m.ok, m.version, m.depth), (true, 3, 1), "新しい成功が、古い失敗に隠されない");
+        let m = db.main_ok_evaluations().unwrap();
+        assert_eq!((m.get(&item).unwrap().version, m.get(&item).unwrap().depth), (2, 2));
+        assert_eq!(m.get(&other).unwrap().depth, 1, "評価 1 だけの品目は、評価 1");
+        assert_eq!(m.len(), 2);
+    }
+
+    /// 評価 2 の取得は、評価済みの品目の状態を下げない。まだ取得していない品目は、取得済みにする
+    #[test]
+    fn a_depth_2_fetch_does_not_downgrade_the_item_status() {
+        let db = TryDb::open_in_memory().unwrap();
+        let s = db.create_session("").unwrap();
+        let (done, _) = db.add_item(s, "https://github.com/o/done", "o/done").unwrap();
+        let (fresh, _) = db.add_item(s, "https://github.com/o/fresh", "o/fresh").unwrap();
+        db.set_item_status(done, "evaluated").unwrap();
+        db.save_fetch_with(done, &fetched(), true).unwrap();
+        db.save_fetch_with(fresh, &fetched(), true).unwrap();
+        assert_eq!(db.get_item(done).unwrap().unwrap().status, "evaluated");
+        assert_eq!(db.get_item(fresh).unwrap().unwrap().status, "fetched");
+        db.save_fetch(done, &fetched()).unwrap();
+        assert_eq!(db.get_item(done).unwrap().unwrap().status, "fetched", "評価 1 の取得は、今までどおり");
     }
 
     #[test]

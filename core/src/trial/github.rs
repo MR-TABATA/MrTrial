@@ -327,6 +327,16 @@ fn required_read_priority(lower: &str) -> Option<u32> {
     }
 }
 
+/// 評価 1 の結果の表示用: ファイル一覧（`listing`）にあるのに、読んでいない、評価 2 の必須読みのファイル（`required_read_priority` に当たるもの）。
+/// 一覧は、先頭の `max_listing` 件までなので、これより多い可能性がある。一覧の並びのまま
+pub fn unread_required_reads(listing: &[String], read: &[FetchedFile]) -> Vec<String> {
+    listing
+        .iter()
+        .filter(|p| required_read_priority(&p.to_ascii_lowercase()).is_some() && !read.iter().any(|f| &f.path == *p))
+        .cloned()
+        .collect()
+}
+
 /// 読む候補の優先度。小さいほど先。候補でなければ `None`。評価 1（`required_reads` なし）の候補（試験用の短い形）。
 #[cfg(test)]
 fn priority(path: &str) -> Option<u32> {

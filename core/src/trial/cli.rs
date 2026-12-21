@@ -4,7 +4,7 @@
 use super::db::{EvaluationRow, FetchRow, ItemRow, TryDb};
 use super::runner::{api_key_in_env, require_api_key, run_eval, EvalConfig, EvalTarget};
 use super::eval::{
-    build_prompt, fnv1a_hex, parse_evaluation, verify_quotes, Kind, PromptInput, EVAL_SCHEMA_VERSION,
+    build_prompt, fnv1a_hex, parse_evaluation, schema_version_for, verify_quotes, Kind, PromptInput,
 };
 use super::github::{fetch_repo, CurlGet, HttpGet, Limits};
 use super::apple_container::AppleContainer;
@@ -66,6 +66,9 @@ pub enum TryCmd {
         /// Also fetch the README in this language for display (not evaluated), e.g. ja / この言語の README があれば、表示用に取る（評価には使わない）。例: ja
         #[arg(long)]
         readme_lang: Option<String>,
+        /// 1 = evaluation 1 (README-centred, as before) / 2 = evaluation 2 (adds the settings and description files, never code) / 取得の深さ。1 は今までどおり、2 は設定・説明のファイルも読む（コードは読まない）
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..=2))]
+        depth: i64,
     },
 
     /// Evaluate with the LLM (shows the plan and asks first) / 評価する（LLM を呼ぶ）。実行前に件数・モデル・送る量を出して、確認する
@@ -96,6 +99,9 @@ pub enum TryCmd {
         /// Time limit per item in seconds / 1 件あたりの制限時間（秒）
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
+        /// 1 = evaluation 1 (as before) / 2 = evaluation 2 (needs `mrtrial fetch --depth 2` first) / 評価の深さ。2 は、先に `mrtrial fetch --depth 2` が要る
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..=2))]
+        depth: i64,
     },
 
     /// Write a report / レポートを出す
@@ -255,9 +261,9 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             }
         }
         TryCmd::Remove { item_id } => cmd_remove(&db, item_id),
-        TryCmd::Fetch { session, again, item, readme_lang } => cmd_fetch(&db, http, session, again, item, readme_lang),
-        TryCmd::Eval { session, dry_run, summary_only, item, yes, model, max_budget_usd, claude, timeout_secs } => {
-            let opts = EvalOpts { session, item, dry_run, summary_only, yes, model, max_budget_usd, program: claude, timeout_secs, has_api_key: api_key_in_env() };
+        TryCmd::Fetch { session, again, item, readme_lang, depth } => cmd_fetch_at(&db, http, session, again, item, readme_lang, depth),
+        TryCmd::Eval { session, dry_run, summary_only, item, yes, model, max_budget_usd, claude, timeout_secs, depth } => {
+            let opts = EvalOpts { session, item, dry_run, summary_only, yes, model, max_budget_usd, program: claude, timeout_secs, depth, has_api_key: api_key_in_env() };
             cmd_eval(&db, &opts, &tty_confirm).await
         }
         TryCmd::Report { session, format, output } => {
@@ -535,7 +541,7 @@ struct ItemPlan {
 fn plan_for_item(db: &TryDb, item_id: i64) -> Result<ItemPlan> {
     let item = db.get_item(item_id)?.ok_or_else(|| anyhow!("{}", crate::tf!("品目 {} がありません", "There is no item {}", item_id)))?;
     let row = db
-        .latest_ok_evaluation(item_id)?
+        .main_ok_evaluation(item_id)?
         .ok_or_else(|| anyhow!("{}", crate::tf!("{} には、評価がありません。先に `mrtrial eval` を実行してください", "{} has no evaluation. Run `mrtrial eval` first", item.repo)))?;
     let latest = db.latest_fetch(item_id)?;
     let (fetch, _) = fetch_used_for_report(db, &latest, &Some(row.clone()))?;
@@ -889,7 +895,14 @@ fn cmd_add(db: &TryDb, urls: &[String], note: &str, session: Option<i64>) -> Res
     Ok(())
 }
 
+/// 評価 1 の取得（今までの `fetch`）。試験用の短い形
+#[cfg(test)]
 fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>) -> Result<()> {
+    cmd_fetch_at(db, http, session, again, only, readme_lang, 1)
+}
+
+/// 取得する。`depth` が 2 のときは、評価 2 の上限（`Limits::depth2()`）で取り、評価 1 の取得とは別に残す
+fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>, depth: i64) -> Result<()> {
     let sid = resolve_session(db, session)?;
     let mut items = db.list_items(sid)?;
     if let Some(id) = only {
@@ -898,11 +911,16 @@ fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, 
             bail!("{}", crate::tf!("品目 {} が、セッション {} にありません", "Item {} is not in session {}", id, sid));
         }
     }
-    let limits = Limits { readme_lang, ..Limits::default() };
+    let limits = Limits { readme_lang, ..if depth >= 2 { Limits::depth2() } else { Limits::default() } };
     let mut failed = 0;
     let mut done = 0;
     for item in items {
-        if item.status != "registered" && item.status != "fetch_failed" && !again {
+        if depth >= 2 {
+            if !again && db.latest_fetch_at_depth(item.id, 2)?.is_some() {
+                println!("{}", crate::tf!("  - [{}] {}（評価 2 の取得は済み。取り直すなら --again）", "  - [{}] {} (already fetched for evaluation 2. Use --again to fetch again)", item.id, item.repo));
+                continue;
+            }
+        } else if item.status != "registered" && item.status != "fetch_failed" && !again && db.latest_fetch_at_depth(item.id, 1)?.is_some() {
             println!("{}", crate::tf!("  - [{}] {}（{}。取り直すなら --again）", "  - [{}] {} ({}. Use --again to fetch again)", item.id, item.repo, item.status));
             continue;
         }
@@ -910,7 +928,7 @@ fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, 
         println!("{}", crate::tf!("  … [{}] {} を取得中", "  … [{}] {} fetching", item.id, item.repo));
         match fetch_repo(http, &repo, &limits) {
             Ok(r) => {
-                db.save_fetch(item.id, &r)?;
+                db.save_fetch_with(item.id, &r, depth >= 2)?;
                 println!(
                     "{}", crate::tf!("  ✓ [{}] {}  commit {}  読んだ: {} 件 / {} バイト{}", "  ✓ [{}] {}  commit {}  read: {} files / {} bytes{}",
                     item.id,
@@ -925,7 +943,10 @@ fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, 
                 done += 1;
             }
             Err(e) => {
-                db.set_item_status(item.id, "fetch_failed")?;
+                // 評価 2 の取得の失敗は、すでに取得か評価がある品目の状態を下げない（成功のときと同じ扱い）。まだ 1 度も取得できていない品目だけ、取得失敗にする
+                if depth < 2 || db.latest_fetch(item.id)?.is_none() {
+                    db.set_item_status(item.id, "fetch_failed")?;
+                }
                 eprintln!("  ✗ [{}] {}: {}", item.id, item.repo, e);
                 failed += 1;
             }
@@ -935,7 +956,11 @@ fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, 
     if failed > 0 {
         bail!("{}", crate::tf!("{} 件の取得に失敗しました", "{} fetches failed", failed));
     }
-    println!("{}", crate::tf!("次: mrtrial eval {} --dry-run", "Next: mrtrial eval {} --dry-run", sid));
+    if depth >= 2 {
+        println!("{}", crate::tf!("次: mrtrial eval {} --depth 2 --dry-run", "Next: mrtrial eval {} --depth 2 --dry-run", sid));
+    } else {
+        println!("{}", crate::tf!("次: mrtrial eval {} --dry-run", "Next: mrtrial eval {} --dry-run", sid));
+    }
     Ok(())
 }
 
@@ -989,6 +1014,8 @@ pub struct EvalOpts {
     pub max_budget_usd: Option<f64>,
     pub program: String,
     pub timeout_secs: u64,
+    /// 評価の深さ（1＝評価 1、2＝評価 2。2 は、先に `fetch --depth 2` で取っておく）
+    pub depth: i64,
     /// 環境に API キーがあるか
     pub has_api_key: bool,
 }
@@ -1008,7 +1035,7 @@ fn tty_confirm(message: &str) -> Result<bool> {
 
 pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result<bool>) -> Result<()> {
     let sid = resolve_session(db, o.session)?;
-    let (mut targets, mut not_fetched) = plan_eval(db, sid, 1)?;
+    let (mut targets, mut not_fetched) = plan_eval(db, sid, o.depth)?;
     if let Some(id) = o.item {
         targets.retain(|t| t.item.id == id);
         not_fetched.retain(|i| i.id == id);
@@ -1016,14 +1043,26 @@ pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result
             bail!("{}", crate::tf!("品目 {} が、セッション {} にありません", "Item {} is not in session {}", id, sid));
         }
         if targets.is_empty() {
-            bail!("{}", crate::tf!("品目 {} は、まだ取得していません。先に取得してください（何も送っていません）", "Item {} is not fetched yet. Fetch it first (nothing was sent)", id));
+            bail!("{}", if o.depth >= 2 {
+                crate::tf!("品目 {} は、評価 2 用の取得がありません。先に `mrtrial fetch --depth 2` を実行してください（何も送っていません）", "Item {} has no fetch for evaluation 2. Run `mrtrial fetch --depth 2` first (nothing was sent)", id)
+            } else {
+                crate::tf!("品目 {} は、まだ取得していません。先に取得してください（何も送っていません）", "Item {} is not fetched yet. Fetch it first (nothing was sent)", id)
+            });
         }
     }
     for it in &not_fetched {
-        eprintln!("{}", crate::tf!("  - [{}] {}: 未取得のため、対象外（先に mrtrial fetch）", "  - [{}] {}: not fetched, so skipped (run mrtrial fetch first)", it.id, it.repo));
+        if o.depth >= 2 {
+            eprintln!("{}", crate::tf!("  - [{}] {}: 評価 2 用の取得が無いため、対象外（先に mrtrial fetch --depth 2）", "  - [{}] {}: no fetch for evaluation 2, so skipped (run mrtrial fetch --depth 2 first)", it.id, it.repo));
+        } else {
+            eprintln!("{}", crate::tf!("  - [{}] {}: 未取得のため、対象外（先に mrtrial fetch）", "  - [{}] {}: not fetched, so skipped (run mrtrial fetch first)", it.id, it.repo));
+        }
     }
     if targets.is_empty() {
-        bail!("{}", crate::tr!("評価できる品目がありません（取得済みのものがありません）", "Nothing to evaluate (nothing has been fetched)"));
+        bail!("{}", if o.depth >= 2 {
+            crate::tr!("評価できる品目がありません（評価 2 用の取得がありません。先に `mrtrial fetch --depth 2`）", "Nothing to evaluate (nothing was fetched for evaluation 2; run `mrtrial fetch --depth 2` first)")
+        } else {
+            crate::tr!("評価できる品目がありません（取得済みのものがありません）", "Nothing to evaluate (nothing has been fetched)")
+        });
     }
     let total: usize = targets.iter().map(|t| t.prompt.len()).sum();
     println!("{}", crate::tf!("【評価の予定】セッション {}", "[Evaluation plan] session {}", sid));
@@ -1040,7 +1079,10 @@ pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result
     println!("{}", crate::tr!("  認証: API キー（ANTHROPIC_API_KEY）", "  Auth: API key (ANTHROPIC_API_KEY)"));
     println!("{}", crate::tr!("  渡すもの: 取得したテキストだけ（道具・設定・秘密・ネットワークは、渡さない）", "  Passed: only the fetched text (no tools, settings, secrets or network)"));
     println!("{}", crate::tr!("  費用の見込み: 未計測（モデルと入力量で変わる）", "  Expected cost: not measured (depends on model and input size)"));
-    println!("{}", crate::tf!("  評価スキーマの版: {}", "  Evaluation schema version: {}", EVAL_SCHEMA_VERSION));
+    if o.depth >= 2 {
+        println!("{}", crate::tr!("  評価の深さ: 2（評価 1 ＋ 設定・説明のファイルの必須読み。コードは読まない・実行しない）", "  Depth: 2 (evaluation 1 plus required reading of settings and description files; code is neither read nor run)"));
+    }
+    println!("{}", crate::tf!("  評価スキーマの版: {}", "  Evaluation schema version: {}", schema_version_for(o.depth)));
     if o.summary_only {
         println!("{}", crate::tr!("\n（LLM は呼んでいません）", "\n(The LLM was not called)"));
         return Ok(());
@@ -1120,8 +1162,9 @@ pub fn render_list(db: &TryDb) -> Result<String> {
 }
 
 fn describe_eval(e: &EvaluationRow) -> String {
-    crate::tf!("版 {}  {}  {}  injection: {}{}{}", "version {}  {}  {}  injection: {}{}{}",
+    crate::tf!("版 {}{}  {}  {}  injection: {}{}{}", "version {}{}  {}  {}  injection: {}{}{}",
         e.version,
+        if e.depth >= 2 { crate::tr!("（評価 2）", " (evaluation 2)") } else { "" },
         e.created_at,
         e.model,
         e.injection_level.as_deref().unwrap_or("-"),
@@ -1155,7 +1198,7 @@ pub fn render_show(db: &TryDb, item_id: i64) -> Result<String> {
             }
         }
     }
-    match db.latest_evaluation(item.id)? {
+    match db.main_evaluation(item.id)? {
         None => writeln!(s, "{}", crate::tr!("  評価: まだ", "  Evaluation: not yet"))?,
         Some(e) => writeln!(s, "{}", crate::tf!("  評価: {}", "  Evaluation: {}", describe_eval(&e)))?,
     }
@@ -1235,7 +1278,7 @@ pub fn render_plan(db: &TryDb, session_id: i64) -> Result<String> {
     let mut any = false;
     for it in &items {
         let latest = db.latest_fetch(it.id)?;
-        let row = db.latest_ok_evaluation(it.id)?;
+        let row = db.main_ok_evaluation(it.id)?;
         let Some(row) = row else {
             writeln!(s, "{}", crate::tf!("## [{}] {}\n\n- 評価がありません（`mrtrial eval`）\n", "## [{}] {}\n\n- No evaluation (`mrtrial eval`)\n", it.id, it.repo))?;
             continue;
@@ -1370,7 +1413,7 @@ fn eval_summary_fields(row: Option<&EvaluationRow>) -> serde_json::Value {
 /// 窓の一覧: 外していない品目を、全セッションをまたいで、新しい順に。`latest_session_id` は、窓が「登録」で足す先
 pub fn render_items_json(db: &TryDb) -> Result<String> {
     let mut items = Vec::new();
-    let evals = db.latest_ok_evaluations()?; // 全品目分を、1 回の問い合わせで
+    let evals = db.main_ok_evaluations()?; // 全品目分を、1 回の問い合わせで
     for it in db.list_all_items()? {
         let mut o = serde_json::json!({
             "item_id": it.id, "session_id": it.session_id, "repo": it.repo, "url": it.url,
@@ -1584,8 +1627,8 @@ fn runs_json(db: &TryDb, item_id: i64) -> Result<Vec<serde_json::Value>> {
 pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
     let item = db.get_item(item_id)?.ok_or_else(|| anyhow!("{}", crate::tf!("品目 {} がありません", "There is no item {}", item_id)))?;
     let latest = db.latest_fetch(item.id)?;
-    let ev_row = db.latest_evaluation(item.id)?; // 直近（失敗かもしれない）
-    let ok_row = db.latest_ok_evaluation(item.id)?; // 最後に成功したもの（あとの再評価が失敗しても、これは残る）
+    let ev_row = db.main_evaluation(item.id)?; // 直近（失敗かもしれない）
+    let ok_row = db.main_ok_evaluation(item.id)?; // 最後に成功したもの（あとの再評価が失敗しても、これは残る）
     let (fetch_used, refetched) = fetch_used_for_report(db, &latest, &ok_row)?;
     let files = match &fetch_used {
         Some(f) => db.fetch_files(f.id)?,
@@ -1615,6 +1658,10 @@ pub fn render_item_json(db: &TryDb, item_id: i64) -> Result<String> {
                     "sample": sample,
                     "version": row.version, "created_at": row.created_at, "model": row.model,
                     "depth": row.depth,
+                    "unread_config_files": if row.depth < 2 {
+                        let listing = db.fetch_by_id(row.fetch_id)?.map(|f| f.meta.listing).unwrap_or_default();
+                        super::github::unread_required_reads(&listing, &files).iter().map(|p| sanitize_for_terminal(p)).collect::<Vec<_>>()
+                    } else { vec![] },
                     "components": ev.components.iter().map(|c| serde_json::json!({"kind": sanitize_for_terminal(&c.kind), "name": sanitize_for_terminal(&c.name), "source": sanitize_for_terminal(&c.source)})).collect::<Vec<_>>(),
                     "cost_usd": row.cost_usd, "duration_ms": row.duration_ms,
                     "kind": kind_label(ev.kind), "summary": ev.summary,
@@ -1676,7 +1723,7 @@ pub fn render_plan_json(db: &TryDb, session_id: i64) -> Result<String> {
     let mut items_json = Vec::new();
     for it in db.list_items(session_id)? {
         let latest = db.latest_fetch(it.id)?;
-        let row = db.latest_ok_evaluation(it.id)?;
+        let row = db.main_ok_evaluation(it.id)?;
         let mut entry = serde_json::json!({
             "item_id": it.id, "repo": it.repo, "url": it.url,
             "status": it.status, "evaluated": false, "problem": null, "entries": [],
@@ -1757,7 +1804,7 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
     let mut details = String::new();
     for it in &items {
         let latest = db.latest_fetch(it.id)?;
-        let eval = db.latest_evaluation(it.id)?;
+        let eval = db.main_evaluation(it.id)?;
         let (fetch, refetched) = fetch_used_for_report(db, &latest, &eval)?;
         let mut notes: Vec<String> = Vec::new();
         if let Some(f) = &fetch {
@@ -1804,6 +1851,18 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
             continue;
         };
         writeln!(details, "{}", crate::tf!("- 評価: {}", "- Evaluation: {}", md_text(&describe_eval(&e))))?;
+        // 直近が失敗でも、前の成功した評価の内容は残す（失敗に隠さない）
+        let e = if e.ok {
+            e
+        } else {
+            match db.main_ok_evaluation(it.id)? {
+                Some(good) => {
+                    writeln!(details, "{}", crate::tf!("- 直前の成功した評価の内容を、下に残します（版 {}）", "- The previous successful evaluation is kept below (version {})", good.version))?;
+                    good
+                }
+                None => continue,
+            }
+        };
         let Some(json) = e.result_json.as_deref().filter(|_| e.ok) else {
             continue;
         };
@@ -1825,6 +1884,15 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
                     writeln!(details)?;
                 }
                 let eval_files = db.fetch_files(e.fetch_id)?;
+                if e.depth < 2 {
+                    let unread = super::github::unread_required_reads(&db.fetch_by_id(e.fetch_id)?.map(|f| f.meta.listing).unwrap_or_default(), &eval_files);
+                    if !unread.is_empty() {
+                        let shown: Vec<String> = unread.iter().take(5).map(|p| format!("`{}`", md_text(p))).collect();
+                        writeln!(details, "{}", crate::tf!("※ 評価 1 は README が中心で、次の設定・説明のファイルを読んでいません（{} 件: {}{}）。読むには `mrtrial fetch --depth 2` のあと `mrtrial eval --depth 2`", "* Evaluation 1 is README-centred and did not read these settings and description files ({}: {}{}). To read them, run `mrtrial fetch --depth 2` then `mrtrial eval --depth 2`",
+                            unread.len(), shown.join(crate::tr!("、", ", ")), if unread.len() > 5 { crate::tr!(" ほか", " and more") } else { "" }))?;
+                        writeln!(details)?;
+                    }
+                }
                 let checks = verify_quotes(&ev, &eval_files);
                 let bad: Vec<_> = checks.iter().filter(|c| !c.ok).collect();
                 if !bad.is_empty() {
@@ -1864,7 +1932,7 @@ pub fn render_report_json(db: &TryDb, session_id: i64) -> Result<String> {
     let mut arr = Vec::new();
     for it in db.list_items(session_id)? {
         let latest = db.latest_fetch(it.id)?;
-        let eval = db.latest_evaluation(it.id)?;
+        let eval = db.main_evaluation(it.id)?;
         let (fetch, _) = fetch_used_for_report(db, &latest, &eval)?;
         let files = match &fetch {
             Some(f) => db.fetch_files(f.id)?.into_iter().map(|x| serde_json::json!({"path": x.path, "bytes": x.bytes})).collect(),
@@ -1911,6 +1979,262 @@ mod tests {
         cmd_fetch(&db, &http, Some(sid), false, None, None).unwrap();
         let item = db.list_items(sid).unwrap()[0].id;
         (db, sid, item)
+    }
+
+    /// 評価 2 用の取得（`skills/a/SKILL.md` を含む）に答える偽の HTTP
+    fn http_with_a_skill() -> super::super::github::tests::FakeHttp {
+        let (mut http, _) = fake_repo();
+        let base = "https://api.github.com/repos/o/r";
+        let sha = super::super::github::tests::SHA;
+        let tree = r#"{"truncated":false,"tree":[
+            {"path":"README.md","type":"blob","size":20},
+            {"path":".mcp.json","type":"blob","size":30},
+            {"path":"skills/a/SKILL.md","type":"blob","size":16}
+        ]}"#;
+        http.routes.insert(format!("{}/git/trees/{}?recursive=1", base, sha), (200, tree.as_bytes().to_vec()));
+        http.routes.insert(format!("{}/contents/skills/a/SKILL.md?ref={}", base, sha), (200, b"---\nname: a\n---".to_vec()));
+        http.routes.insert(format!("{}/contents/.mcp.json?ref={}", base, sha), (200, b"{\"mcpServers\":{}}".to_vec()));
+        http
+    }
+
+    /// `fetch --depth 2`: 評価 2 の取得を、評価 1 の取得とは別に残す。評価済みの品目の状態を下げない。済みのものは取り直さない（--again で取り直す）
+    #[test]
+    fn fetch_depth_2_is_kept_apart_and_does_not_downgrade_the_item() {
+        let (db, sid, item) = setup();
+        db.set_item_status(item, "evaluated").unwrap();
+        let d1 = db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id;
+        let http = http_with_a_skill();
+        cmd_fetch_at(&db, &http, Some(sid), false, None, None, 2).unwrap();
+        let d2 = db.latest_fetch_at_depth(item, 2).unwrap().unwrap();
+        let paths: Vec<String> = db.fetch_files(d2.id).unwrap().into_iter().map(|f| f.path).collect();
+        assert!(paths.contains(&"skills/a/SKILL.md".to_string()) && paths.contains(&".mcp.json".to_string()), "{paths:?}");
+        assert_eq!(db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id, d1, "評価 1 の取得は、そのまま");
+        assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated", "評価済みを、取得済みに戻さない");
+        // 済みのものは、取りに行かない
+        let n = http.calls.lock().unwrap().len();
+        cmd_fetch_at(&db, &http, Some(sid), false, None, None, 2).unwrap();
+        assert_eq!(http.calls.lock().unwrap().len(), n);
+        cmd_fetch_at(&db, &http, Some(sid), true, None, None, 2).unwrap();
+        assert!(http.calls.lock().unwrap().len() > n, "--again は取り直す");
+    }
+
+    /// 評価 2 の取得を先にした品目も、評価 1 の取得は、飛ばされず取れる（状態が「取得済み」でも、評価 1 の取得が無ければ取る）
+    #[test]
+    fn a_depth_2_fetch_first_does_not_stop_the_depth_1_fetch() {
+        let db = TryDb::open_in_memory().unwrap();
+        cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
+        let sid = db.latest_session_id().unwrap().unwrap();
+        let item = db.list_items(sid).unwrap()[0].id;
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        assert_eq!(db.get_item(item).unwrap().unwrap().status, "fetched");
+        assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_none());
+        let (http, _) = fake_repo();
+        cmd_fetch(&db, &http, Some(sid), false, None, None).unwrap();
+        assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_some(), "評価 1 の取得も取れた");
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_some());
+    }
+
+    /// `eval --depth 2`: 評価 2 の取得が無ければ、何も送らずに断り、次の手を示す。あれば、評価 2 の取得から評価し、結果（失敗も）を、深さ 2・版 4 で残す
+    #[tokio::test]
+    async fn eval_depth_2_needs_a_depth_2_fetch_and_records_depth_2() {
+        let (db, sid, item) = setup();
+        let never = |_: &str| -> Result<bool> { panic!("取得が無いときは、確認も求めない") };
+        let e = cmd_eval(&db, &EvalOpts { depth: 2, ..opts(Some(sid), false, false, "/no/such/claude") }, &never).await.unwrap_err().to_string();
+        assert!(e.contains("fetch --depth 2") || e.contains("評価 2 用の取得"), "{e}");
+        let e = cmd_eval(&db, &EvalOpts { item: Some(item), depth: 2, ..opts(Some(sid), false, false, "/no/such/claude") }, &never).await.unwrap_err().to_string();
+        assert!(e.contains("fetch --depth 2"), "{e}");
+        assert!(db.latest_evaluation(item).unwrap().is_none(), "何も記録しない");
+
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        let (targets, _) = plan_eval(&db, sid, 2).unwrap();
+        assert!(targets[0].prompt.contains("skills/a/SKILL.md") && targets[0].prompt.contains("`components`"));
+        // 実行ファイルが無くても、失敗が、深さ 2・版 4 で残る
+        let e = cmd_eval(&db, &EvalOpts { depth: 2, ..opts(Some(sid), false, true, "/no/such/claude") }, &never).await.unwrap_err().to_string();
+        assert!(e.contains("評価に失敗"), "{e}");
+        let row = db.latest_evaluation(item).unwrap().unwrap();
+        assert_eq!((row.ok, row.depth, row.schema_version), (false, 2, 4));
+        // 評価 1 は、今までの取得で、今までどおり
+        let (t1, _) = plan_eval(&db, sid, 1).unwrap();
+        assert!(!t1[0].prompt.contains("skills/a/SKILL.md"));
+    }
+
+    /// 評価 1 の結果には、一覧にあるのに読んでいない設定・説明のファイルがあるときだけ、その名前と件数を出す（`report`・窓用の JSON）。評価 2 の結果・無いときは、出さない
+    #[test]
+    fn depth_1_results_name_the_unread_config_files_only_when_there_are_some() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        let ev = serde_json::json!({
+            "summary": "s", "kind": "plugin", "features": [], "start_needs": [], "platforms": [],
+            "install": [], "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
+        }).to_string();
+        let add = |depth: i64, fetch: i64| db.add_evaluation(&NewEvaluation { depth, item_id: item, fetch_id: fetch, model: "m", prompt_hash: "h", schema_version: 3,
+            result_json: Some(&ev), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        // 一覧に、読んでいない足すものが無い取得: 何も出さない
+        add(1, fid);
+        assert!(!render_report_md(&db, sid).unwrap().contains("評価 1 は README が中心"));
+        let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!(v["evaluation"]["unread_config_files"].as_array().unwrap().len(), 0);
+        // 一覧に、読んでいない足すものがある取得で評価 1: 名前と件数が出る
+        let mut r = super::super::github::FetchResult {
+            owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
+            description: None, license: None, topics: vec![], tree_truncated: false, truncated: false,
+            files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: 4, content: "demo".into() }],
+            skipped: vec![], listing: vec!["README.md".into(), ".mcp.json".into(), "skills/a/SKILL.md".into(), "src/x.py".into()], listing_total: 4,
+        };
+        let f2 = db.save_fetch(item, &r).unwrap();
+        add(1, f2);
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("評価 1 は README が中心") && md.contains("2 件") && md.contains("skills/a/SKILL.md") && !md.contains("src/x.py"), "{md}");
+        let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!(v["evaluation"]["unread_config_files"], serde_json::json!([".mcp.json", "skills/a/SKILL.md"]));
+        // 評価 2 の結果: 出さない（読んだので）
+        r.files.push(super::super::github::FetchedFile { path: ".mcp.json".into(), bytes: 2, content: "{}".into() });
+        let f3 = db.save_fetch_with(item, &r, true).unwrap();
+        add(2, f3);
+        assert!(!render_report_md(&db, sid).unwrap().contains("評価 1 は README が中心"));
+        let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!((v["evaluation"]["depth"].clone(), v["evaluation"]["unread_config_files"].as_array().unwrap().len()), (serde_json::json!(2), 0));
+    }
+
+    /// 評価の深さごとに、概要の違う成功した評価を保存する（どの評価が、画面・計画に使われたかを、概要で見分ける）
+    fn seed_depth_eval(db: &TryDb, item: i64, fid: i64, depth: i64, summary: &str, ok: bool) {
+        let json = serde_json::json!({
+            "summary": summary, "kind": "library", "features": [], "start_needs": [], "platforms": [],
+            "install": [{"method": "pip", "command": "pip install demo", "source": "README.md", "quote": "demo"}],
+            "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": []
+        }).to_string();
+        db.add_evaluation(&NewEvaluation { depth, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: if depth >= 2 { 4 } else { 3 },
+            result_json: if ok { Some(&json) } else { None }, injection_level: Some("none"), duration_ms: None, cost_usd: None, ok,
+            error: if ok { None } else { Some("評価 2 の失敗") } }).unwrap();
+    }
+
+    /// 評価 1 が成功し、評価 2 が失敗した品目: 失敗は直近として見え、成功した評価 1 は、画面・`report`・計画・一覧から隠れない。
+    /// そのあとに評価 1 を取り直して成功したら、古い評価 2 の失敗は、新しい成功を隠さない
+    #[test]
+    fn a_failed_depth_2_keeps_the_good_depth_1_visible_and_never_hides_a_newer_success() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        seed_depth_eval(&db, item, fid, 1, "評価 1 の概要", true); // 版 1
+        seed_depth_eval(&db, item, fid, 2, "", false); // 版 2: 評価 2 が失敗
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!(d["last_error"], "評価 2 の失敗", "失敗の理由は、直近として出る");
+        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(1), Some(1), Some("評価 1 の概要")), "成功した評価 1 は、残る");
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("失敗") && md.contains("評価 1 の概要") && md.contains("直前の成功した評価の内容"), "report は、失敗を示したうえで、成功した評価 1 の中身を残す: {md}");
+        let l: serde_json::Value = serde_json::from_str(&render_items_json(&db).unwrap()).unwrap();
+        assert_eq!((l["items"][0]["evaluated"].as_bool(), l["items"][0]["version"].as_i64()), (Some(true), Some(1)));
+        assert_eq!(plan_for_item(&db, item).unwrap().row.version, 1);
+        // 評価 1 を取り直して成功: 古い評価 2 の失敗は、新しい成功を隠さない
+        seed_depth_eval(&db, item, fid, 1, "取り直した評価 1 の概要", true); // 版 3
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert!(d["last_error"].is_null(), "古い失敗を、今の失敗として出さない: {d}");
+        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(3), Some("取り直した評価 1 の概要")));
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("取り直した評価 1 の概要") && !md.contains("直前の成功した評価の内容"), "{md}");
+        assert_eq!(plan_for_item(&db, item).unwrap().row.version, 3);
+    }
+
+    /// 計画・計画の JSON・一覧の JSON・品目の JSON・`report` は、評価 2 の成功を、あとの評価 1 の成功より優先して読む
+    /// （最新の評価の取得に戻ると、評価 2 を実行した品目の計画に、評価 1 の内容が出続ける）
+    #[test]
+    fn plan_list_item_and_report_prefer_a_successful_depth_2_over_a_newer_depth_1() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        seed_depth_eval(&db, item, fid, 1, "概要 1", true); // 版 1
+        seed_depth_eval(&db, item, fid, 2, "概要 2", true); // 版 2
+        seed_depth_eval(&db, item, fid, 1, "概要 3", true); // 版 3（あとの評価 1）
+        assert_eq!(db.latest_evaluation(item).unwrap().unwrap().version, 3, "最新は、評価 1（版 3）");
+        let plan = plan_for_item(&db, item).unwrap();
+        assert_eq!((plan.row.version, plan.row.depth, plan.ev.summary.as_str()), (2, 2, "概要 2"), "plan_for_item");
+        let p: serde_json::Value = serde_json::from_str(&render_plan_json(&db, sid).unwrap()).unwrap();
+        assert_eq!((p["items"][0]["version"].as_i64(), p["items"][0]["summary"].as_str()), (Some(2), Some("概要 2")), "render_plan_json");
+        let l: serde_json::Value = serde_json::from_str(&render_items_json(&db).unwrap()).unwrap();
+        assert_eq!(l["items"][0]["version"].as_i64(), Some(2), "render_items_json");
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(2), Some("概要 2")), "render_item_json");
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("概要 2") && !md.contains("概要 3"), "render_report_md: {md}");
+        let rj: serde_json::Value = serde_json::from_str(&render_report_json(&db, sid).unwrap()).unwrap();
+        assert!(rj.to_string().contains("概要 2") && !rj.to_string().contains("概要 3"), "render_report_json: {rj}");
+        // 履歴は、全部並ぶ（版 3・2・1）
+        assert_eq!(d["history"].as_array().unwrap().len(), 3);
+    }
+
+    /// 評価 2 の取得に失敗しても、すでに取得か評価がある品目の状態を下げない（成功のときと同じ）。まだ 1 度も取得できていない品目だけ、取得失敗にする。評価 1 の失敗は、今までどおり
+    #[test]
+    fn a_failed_depth_2_fetch_does_not_downgrade_an_item_that_already_has_a_fetch() {
+        let (db, sid, item) = setup();
+        db.set_item_status(item, "evaluated").unwrap();
+        let (mut broken, _) = fake_repo();
+        broken.routes.clear();
+        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, None, None, 2).is_err(), "失敗は、エラーで返す");
+        assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated", "評価済みを、取得失敗に落とさない");
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none());
+        // 取得済み（評価前）も、同じ
+        db.set_item_status(item, "fetched").unwrap();
+        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, None, None, 2).is_err());
+        assert_eq!(db.get_item(item).unwrap().unwrap().status, "fetched");
+        // まだ 1 度も取得できていない品目は、評価 2 の取得の失敗で、取得失敗になる
+        let db2 = TryDb::open_in_memory().unwrap();
+        cmd_add(&db2, &["https://github.com/o/r".to_string()], "", None).unwrap();
+        let sid2 = db2.latest_session_id().unwrap().unwrap();
+        assert!(cmd_fetch_at(&db2, &broken, Some(sid2), false, None, None, 2).is_err());
+        assert_eq!(db2.list_items(sid2).unwrap()[0].status, "fetch_failed");
+        // 評価 1 の取得の失敗は、今までどおり、取得失敗にする
+        let db3 = TryDb::open_in_memory().unwrap();
+        cmd_add(&db3, &["https://github.com/o/r".to_string()], "", None).unwrap();
+        let sid3 = db3.latest_session_id().unwrap().unwrap();
+        assert!(cmd_fetch_at(&db3, &broken, Some(sid3), false, None, None, 1).is_err());
+        assert_eq!(db3.list_items(sid3).unwrap()[0].status, "fetch_failed");
+    }
+
+    /// `eval --depth 2` が成功したとき: 結果が、深さ 2・スキーマ版 4 で、評価 2 の取得に結びついて保存される。足すものの引用は、確認できる。
+    /// 主の評価（画面・計画）は、評価 2 になる。評価 1 の結果は、そのまま残る
+    #[tokio::test]
+    async fn eval_depth_2_success_saves_depth_2_schema_version_4_and_becomes_the_main_evaluation() {
+        use std::os::unix::fs::PermissionsExt;
+        let (db, sid, item) = setup();
+        seed_depth_eval(&db, item, db.latest_fetch(item).unwrap().unwrap().id, 1, "評価 1 の概要", true); // 先に、評価 1 が成功している
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        let d2_fetch = db.latest_fetch_at_depth(item, 2).unwrap().unwrap().id;
+        let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake-eval2").unwrap();
+        let structured = serde_json::json!({
+            "summary": "評価 2 の概要", "kind": "plugin", "features": [], "start_needs": [], "platforms": [],
+            "install": [], "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": [],
+            "components": [{"kind": "skill", "name": "a", "source": "skills/a/SKILL.md", "quote": "name: a"}]
+        });
+        let envelope = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "structured_output": structured,
+            "total_cost_usd": 0.02, "duration_ms": 10, "session_id": "s"});
+        std::fs::write(dir.path().join("out.json"), envelope.to_string()).unwrap();
+        let program = dir.path().join("claude");
+        std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", dir.path().join("out.json").display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let never = |_: &str| -> Result<bool> { panic!("--yes のとき、確認を求めない") };
+        cmd_eval(&db, &EvalOpts { depth: 2, ..opts(Some(sid), false, true, &program.display().to_string()) }, &never).await.unwrap();
+        let row = db.latest_evaluation(item).unwrap().unwrap();
+        assert_eq!((row.ok, row.depth, row.schema_version, row.fetch_id), (true, 2, 4, d2_fetch));
+        let main = db.main_ok_evaluation(item).unwrap().unwrap();
+        assert_eq!((main.id, main.depth), (row.id, 2), "主は、評価 2");
+        assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated");
+        // 画面（品目の JSON）・計画・report が、評価 2 の結果を使う。足すものの引用は、確認できている
+        let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
+        assert_eq!((d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(2), Some("評価 2 の概要")));
+        assert_eq!(d["evaluation"]["components"].as_array().unwrap().len(), 1);
+        assert_eq!(plan_for_item(&db, item).unwrap().row.depth, 2);
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("評価 2 の概要") && md.contains("足すもの") && !md.contains("根拠（引用）を確認できなかった"), "{md}");
+        // 評価 1 の結果は、履歴に残る
+        assert_eq!(d["history"].as_array().unwrap().len(), 2);
+    }
+
+    /// 一覧の評価の行に、評価 2 だと分かる印が出る（評価 1 は、今までの表示のまま）
+    #[test]
+    fn describe_eval_marks_depth_2_only() {
+        let (db, _sid, item, fid) = seeded_without_evaluation();
+        let add = |depth: i64| db.add_evaluation(&NewEvaluation { depth, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3,
+            result_json: Some("{}"), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        add(1);
+        add(2);
+        let rows = db.list_evaluations(item).unwrap();
+        assert!(!describe_eval(&rows[1]).contains("評価 2") && describe_eval(&rows[0]).contains("評価 2"), "{} / {}", describe_eval(&rows[0]), describe_eval(&rows[1]));
     }
 
     #[test]
@@ -1979,7 +2303,7 @@ mod tests {
         EvalOpts {
             session, item: None, summary_only: false, dry_run, yes,
             model: Some("m".into()), max_budget_usd: Some(0.5),
-            program: program.to_string(), timeout_secs: 20, has_api_key: true,
+            program: program.to_string(), timeout_secs: 20, depth: 1, has_api_key: true,
         }
     }
 
