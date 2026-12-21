@@ -89,6 +89,19 @@ pub struct Limits {
     pub max_listing: usize,
     /// 窓で読むための、利用者の言語（`ja`・`zh-Hant-TW` など）。その言語の README があれば、表示用に 1 件だけ足す
     pub readme_lang: Option<String>,
+    /// 評価 2: 設定・説明のファイル（`.mcp.json`・`skills/*/SKILL.md`・`commands/*.md`・`agents/*.md`）を、必ず読む候補に足す。
+    /// コードは読まない。評価 1（既定）では、足さない
+    pub required_reads: bool,
+}
+
+/// 評価 2 の、読むファイル数の上限（実在のプラグイン 4 件の測定から。`plugin-eval/design.md` の決めたこと 18。評価 1 の 12 件は変えない）
+pub const DEPTH2_MAX_FILES: usize = 40;
+
+impl Limits {
+    /// 評価 2 の上限: 件数は `DEPTH2_MAX_FILES`、1 ファイル・合計の大きさは評価 1 と同じ。設定・説明のファイルを必ず読む候補に足す
+    pub fn depth2() -> Self {
+        Limits { max_files: DEPTH2_MAX_FILES, required_reads: true, ..Limits::default() }
+    }
 }
 
 impl Default for Limits {
@@ -96,6 +109,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             readme_lang: None,
+            required_reads: false,
             max_files: 12,
             max_file_bytes: 100_000,
             max_total_bytes: 400_000,
@@ -295,9 +309,38 @@ fn nested_manifest_priority(lower_path: &str) -> Option<u32> {
     Some(6)
 }
 
-/// 読む候補の優先度。小さいほど先。候補でなければ `None`。
+/// 評価 2 で、必ず読む候補にする設定・説明のファイル（プラグインの根の直下の決まった名前だけ。コードは含めない）。
+/// - `.mcp.json`: 宣言（`hooks/hooks.json` と同じ順）
+/// - `skills/<名前>/SKILL.md`・`commands/<名前>.md`・`agents/<名前>.md`: 説明。ほかの候補（README・マニフェスト・宣言・フックのスクリプト・Dockerfile・LICENSE）の後
+///
+/// 根の下の別のフォルダ（`plugins/x/skills/…` など、マーケットプレイスの中の個別のプラグイン）や、`commands/` の下の階層は、対象にしない。
+/// `lower` は小文字にしたパス。
+fn required_read_priority(lower: &str) -> Option<u32> {
+    if lower == ".mcp.json" {
+        return Some(2);
+    }
+    let segs: Vec<&str> = lower.split('/').collect();
+    match segs.as_slice() {
+        ["skills", name, "skill.md"] if !name.is_empty() => Some(7),
+        ["commands", name] | ["agents", name] if name.ends_with(".md") && name.len() > ".md".len() => Some(7),
+        _ => None,
+    }
+}
+
+/// 読む候補の優先度。小さいほど先。候補でなければ `None`。評価 1（`required_reads` なし）の候補（試験用の短い形）。
+#[cfg(test)]
 fn priority(path: &str) -> Option<u32> {
+    priority_with(path, false)
+}
+
+/// `required_reads`（評価 2）のときは、設定・説明のファイル（`required_read_priority`）も候補にする。評価 1 の候補は、そのまま
+fn priority_with(path: &str, required_reads: bool) -> Option<u32> {
     let lower = path.to_ascii_lowercase();
+    if required_reads {
+        if let Some(p) = required_read_priority(&lower) {
+            return Some(p);
+        }
+    }
     match lower.as_str() {
         ".claude-plugin/plugin.json" | ".claude-plugin/marketplace.json" => return Some(1),
         "hooks/hooks.json" => return Some(2),
@@ -392,7 +435,7 @@ pub fn for_evaluation(files: &[FetchedFile]) -> Vec<FetchedFile> {
 fn select_files(entries: &[TreeEntry], limits: &Limits) -> (Vec<TreeEntry>, Vec<Skipped>, bool) {
     let mut cands: Vec<(u32, &TreeEntry)> = entries
         .iter()
-        .filter_map(|e| priority(&e.path).map(|p| (p, e)))
+        .filter_map(|e| priority_with(&e.path, limits.required_reads).map(|p| (p, e)))
         .collect();
     // 原文の README があるときは、ほかの言語の翻訳版を読まない（翻訳が多いと、ファイル数の上限を使い切って、原文や設定が読めなくなる）
     let has_main = entries.iter().any(|e| matches!(e.path.to_ascii_lowercase().as_str(), "readme.md" | "readme.rst" | "readme"));
@@ -773,6 +816,112 @@ pub mod tests {
         assert_eq!(priority("docs/README.md"), None);
         assert_eq!(priority(".claude-plugin/plugin.json"), Some(1));
         assert_eq!(priority("src/main.rs"), None);
+    }
+
+    /// 評価 2 の必須読み: 設定・説明のファイルだけを、根の決まった名前で拾う。評価 1 では、拾わない
+    #[test]
+    fn required_reads_pick_only_named_config_and_description_files_at_the_root() {
+        for (path, want) in [
+            (".mcp.json", Some(2)),
+            ("skills/a/SKILL.md", Some(7)),
+            ("Skills/A/skill.md", Some(7)),
+            ("commands/x.md", Some(7)),
+            ("agents/x.md", Some(7)),
+        ] {
+            assert_eq!(priority_with(path, true), want, "{path}");
+        }
+        for path in [
+            "skills/SKILL.md", "skills/a/b/SKILL.md", "skills/a/notes.md", "docs/skills/a/SKILL.md", "plugins/x/skills/a/SKILL.md",
+            "commands/sub/x.md", "commands/x.sh", "commands/.md", "agents/x.json", "src/.mcp.json", "bin/run", "src/main.rs", "tests/skills/a/SKILL.md",
+        ] {
+            assert_eq!(priority_with(path, true), None, "{path} は、必須読みの対象ではない");
+        }
+        // 評価 1: 足さない（今までの候補だけ）
+        for path in [".mcp.json", "skills/a/SKILL.md", "commands/x.md", "agents/x.md"] {
+            assert_eq!(priority_with(path, false), None, "{path}");
+        }
+        // 評価 1 の候補は、評価 2 でも、同じ優先度
+        for path in ["README.md", ".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/session-start", "package.json", "LICENSE", "packages/x/package.json"] {
+            assert_eq!(priority_with(path, true), priority(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn depth2_limits_differ_from_depth1_only_in_file_count_and_required_reads() {
+        let d1 = Limits::default();
+        let d2 = Limits::depth2();
+        assert_eq!((d1.max_files, d1.required_reads), (12, false));
+        assert_eq!((d2.max_files, d2.required_reads), (40, true));
+        assert_eq!((d2.max_file_bytes, d2.max_total_bytes), (d1.max_file_bytes, d1.max_total_bytes));
+        assert_eq!(d2.max_listing, d1.max_listing);
+    }
+
+    /// 評価 2: 上限（40 件）を超えた分は、読まずに、名前と理由つきで残る。README・マニフェスト・宣言・フックのスクリプトが先で、説明のファイルは後
+    #[test]
+    fn depth2_selects_required_reads_after_the_core_files_and_reports_what_it_did_not_read() {
+        let entry = |p: &str| TreeEntry { path: p.into(), size: 10 };
+        let mut entries = vec![
+            entry("README.md"), entry(".claude-plugin/plugin.json"), entry(".mcp.json"), entry("hooks/hooks.json"), entry("hooks/s.sh"),
+            entry("commands/c.md"), entry("agents/a.md"), entry("src/x.py"), entry("bin/run"),
+        ];
+        entries.extend((0..45).map(|i| entry(&format!("skills/s{i:02}/SKILL.md"))));
+        let (chosen, skipped, truncated) = select_files(&entries, &Limits::depth2());
+        let paths: Vec<&str> = chosen.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(chosen.len(), 40);
+        assert_eq!(&paths[..5], ["README.md", ".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json", "hooks/s.sh"], "核になるものが先");
+        assert_eq!(&paths[5..7], ["agents/a.md", "commands/c.md"]);
+        assert!(!paths.contains(&"src/x.py") && !paths.contains(&"bin/run"), "コードは読まない");
+        assert!(truncated);
+        let skipped_paths: Vec<&str> = skipped.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(skipped_paths.len(), 12, "{skipped_paths:?}");
+        assert_eq!(skipped_paths.first().copied(), Some("skills/s33/SKILL.md"));
+        assert_eq!(skipped_paths.last().copied(), Some("skills/s44/SKILL.md"));
+        assert!(skipped.iter().all(|s| s.reason.contains("40")), "上限の件数を理由に書く: {:?}", skipped[0].reason);
+        // 評価 1 の上限では、説明のファイルは、候補にならない
+        let (c1, s1, t1) = select_files(&entries, &Limits::default());
+        let p1: Vec<&str> = c1.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(p1, ["README.md", ".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/s.sh"]);
+        assert!(s1.is_empty() && !t1);
+    }
+
+    /// 評価 2 の取得: 説明のファイルは取りに行き、コードは取りに行かない。評価 1 では、どちらも取りに行かない
+    #[test]
+    fn depth2_fetch_reads_description_files_but_never_code() {
+        let (mut http, repo) = fake_repo();
+        let base = "https://api.github.com/repos/o/r";
+        let tree = r#"{"truncated":false,"tree":[
+            {"path":"README.md","type":"blob","size":20},
+            {"path":".mcp.json","type":"blob","size":30},
+            {"path":"skills/a/SKILL.md","type":"blob","size":12},
+            {"path":"commands/c.md","type":"blob","size":12},
+            {"path":"agents/g.md","type":"blob","size":12},
+            {"path":"plugins/x/skills/b/SKILL.md","type":"blob","size":12},
+            {"path":"src/a.py","type":"blob","size":5},
+            {"path":"bin/run","type":"blob","size":5},
+            {"path":"skills/../evil/SKILL.md","type":"blob","size":1}
+        ]}"#;
+        http.routes.insert(format!("{}/git/trees/{}?recursive=1", base, SHA), (200, tree.as_bytes().to_vec()));
+        for (path, body) in [
+            ("README.md", "# r"), (".mcp.json", "{\"mcpServers\":{}}"), ("skills/a/SKILL.md", "---\nname: a\n---"),
+            ("commands/c.md", "do c"), ("agents/g.md", "agent g"),
+        ] {
+            http.routes.insert(format!("{}/contents/{}?ref={}", base, path, SHA), (200, body.as_bytes().to_vec()));
+        }
+        let r = fetch_repo(&http, &repo, &Limits::depth2()).unwrap();
+        let paths: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["README.md", ".mcp.json", "agents/g.md", "commands/c.md", "skills/a/SKILL.md"]);
+        assert!(!r.truncated && r.skipped.is_empty());
+        {
+            let calls = http.calls.lock().unwrap();
+            for no in ["src/a.py", "bin/run", "plugins/x", "evil"] {
+                assert!(!calls.iter().any(|u| u.contains(no)), "{no} は取りに行かない");
+            }
+        }
+        // 評価 1: README だけ（説明のファイルは取りに行かない）
+        http.calls.lock().unwrap().clear();
+        let r1 = fetch_repo(&http, &repo, &Limits::default()).unwrap();
+        assert_eq!(r1.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["README.md"]);
+        assert!(!http.calls.lock().unwrap().iter().any(|u| u.contains("SKILL.md") || u.contains(".mcp.json") || u.contains("commands/")));
     }
 
     #[test]
