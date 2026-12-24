@@ -43,6 +43,8 @@ final class TrialOverviewTests: XCTestCase {
         XCTAssertEqual(TrialOverview.componentSummary([c("mcp_server"), c("skill"), c("skill")]), "スキル 2・MCP サーバー 1")
         XCTAssertEqual(TrialOverview.componentSummary([c("hook"), c("weird"), c("other")]), "フック 1・その他 2", "知らない種類は、その他に数える")
         XCTAssertEqual(TrialOverview.componentSummary([]), "")
+        XCTAssertEqual(["mcp_server", "skill", "weird"].map(TrialOverview.componentLabel), ["MCP サーバー", "スキル", "その他"])
+        XCTAssertEqual(["hook", "network"].map(TrialOverview.isHeavyRisk), [true, false])
     }
 
     func testExplainSpeaksOnlyAboutKnownForms() {

@@ -3466,6 +3466,9 @@ mod tests {
         use super::super::github::{FetchResult, FetchedFile};
         let out = std::env::var("MRTRIAL_DEMO_DB").expect("MRTRIAL_DEMO_DB");
         let _ = std::fs::remove_file(&out);
+        // `MRTRIAL_DEMO_LANG=en` で、架空の文面を英語にする（README の画像用）
+        let en = std::env::var("MRTRIAL_DEMO_LANG").is_ok_and(|v| v == "en");
+        let t = |ja: &'static str, english: &'static str| if en { english } else { ja };
         let db = TryDb::open(std::path::Path::new(&out)).unwrap();
         cmd_add(&db, &["https://github.com/demo/plugin-one".to_string(), "https://github.com/demo/plugin-two".to_string()], "", None).unwrap();
         let sid = db.latest_session_id().unwrap().unwrap();
@@ -3473,7 +3476,7 @@ mod tests {
         let readme = "# demo plugin\n\nA demo plugin. Install: npx demo-plugin\n";
         let fetch = |item: i64, listing: &[&str], files: Vec<FetchedFile>, depth2: bool| {
             let fr = FetchResult { topics: vec![], owner: "demo".into(), repo: "p".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
-                description: Some("架空のデモ".into()), license: None, tree_truncated: false, truncated: false, listing_total: listing.len(),
+                description: Some(t("架空のデモ", "A fictional demo").into()), license: None, tree_truncated: false, truncated: false, listing_total: listing.len(),
                 listing: listing.iter().map(|s| s.to_string()).collect(), files, skipped: vec![] };
             db.save_fetch_with(item, &fr, depth2).unwrap()
         };
@@ -3481,18 +3484,21 @@ mod tests {
         // 品目 1: 一読だけ。一覧には設定・説明のファイルがあるが、読んでいない
         let id1 = items[0].id;
         let fid1 = fetch(id1, &["README.md", ".mcp.json", "skills/review/SKILL.md", "commands/ship.md"], vec![f("README.md", readme)], false);
-        seed_depth_eval(&db, id1, fid1, 1, "コードの変更を、決まった観点でレビューするコマンドを足す、架空のデモのプラグインです。npx で始められます。", true);
+        seed_depth_eval(&db, id1, fid1, 1, t("コードの変更を、決まった観点でレビューするコマンドを足す、架空のデモのプラグインです。npx で始められます。", "A fictional demo plugin that adds a command for reviewing code changes against a fixed checklist. You start it with npx."), true);
         // 品目 2: 精査まで済み
         let id2 = items[1].id;
         let fid_a = fetch(id2, &["README.md", ".mcp.json", "skills/review/SKILL.md"], vec![f("README.md", readme)], false);
-        seed_depth_eval(&db, id2, fid_a, 1, "コードのレビューを手伝う、架空のデモのプラグインです。", true);
+        seed_depth_eval(&db, id2, fid_a, 1, t("コードのレビューを手伝う、架空のデモのプラグインです。", "A fictional demo plugin that helps with code review."), true);
         let fid_b = fetch(id2, &["README.md", ".mcp.json", "skills/review/SKILL.md"],
-            vec![f("README.md", readme), f(".mcp.json", "{\"mcpServers\":{\"demo\":{\"command\":\"npx\"}}}"), f("skills/review/SKILL.md", "---\nname: review\n---\nReview code.")], true);
+            vec![f("README.md", readme), f(".mcp.json", "{\"mcpServers\":{\"demo\":{\"command\":\"npx\",\"env\":{\"GITHUB_TOKEN\":\"${GITHUB_TOKEN}\"}}}}"), f("skills/review/SKILL.md", "---\nname: review\n---\nReview code.")], true);
         let json = serde_json::json!({
-            "summary": "コードのレビューを手伝う、架空のデモのプラグインです。レビュー用のスキルと、MCP サーバーを 1 つ足します。", "kind": "plugin",
+            "summary": t("コードのレビューを手伝う、架空のデモのプラグインです。レビュー用のスキルと、MCP サーバーを 1 つ足します。", "A fictional demo plugin that helps with code review. It adds a review skill and one MCP server."), "kind": "plugin",
             "features": [], "start_needs": [], "platforms": [],
             "install": [{"method": "npx", "command": "npx demo-plugin", "source": "README.md", "quote": "npx demo-plugin"}],
-            "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": ["commands/ は一覧に無く、読んでいません"],
+            "requires": {}, "risks": [
+                {"kind": "credentials", "note": t("MCP サーバーに、GitHub のトークンを渡します", "Passes your GitHub token to the MCP server"), "source": ".mcp.json", "quote": "GITHUB_TOKEN"},
+                {"kind": "network", "note": t("MCP サーバーは npx で起動します", "The MCP server is started with npx"), "source": ".mcp.json", "quote": "\"command\":\"npx\""}],
+            "injection": {"level": "none", "findings": []}, "unknowns": [t("commands/ は一覧に無く、読んでいません", "commands/ is not in the file list, so it was not read")],
             "components": [
                 {"kind": "skill", "name": "review", "source": "skills/review/SKILL.md", "quote": "name: review"},
                 {"kind": "mcp_server", "name": "demo", "source": ".mcp.json", "quote": "\"command\":\"npx\""}]

@@ -8,6 +8,8 @@ MrTrial は、小さな macOS アプリ（と CLI）です。リポジトリの 
 
 窓・CLI のメッセージ・AI の評価は、Mac の言語が日本語なら日本語、ほかは英語です（`MRTRIAL_LANG=ja|en` で切り替え）。
 
+![MrTrial の精査の結果: プラグインが足すものと、インストールのコマンド（架空のデータ）](docs/images/scrutiny-ja.png)
+
 ## できること
 
 1. リポジトリの URL を**集める**。GitHub を検索して、結果から足すこともできます。

@@ -313,8 +313,8 @@ struct TrialDetailPane: View {
                 note(tr("評価のあとに、取得し直しています。下の内容は、評価に使った取得のものです。", "Fetched again after this evaluation. The content below is what the evaluation used."))
             }
             whatItDoes(item, ev)
-            containerSection(item, d, ev)
             riskSection(item, d, ev)
+            containerSection(item, d, ev)
             moreSection(item, ev)
         } else if d.last_error == nil && d.problem == nil {
             if TrialStatus.isFetched(item.status) {
@@ -875,10 +875,11 @@ struct TrialDetailPane: View {
     @ViewBuilder
     private func depthLines(_ item: TrialListItem, _ ev: TrialDetail.Evaluation) -> some View {
         if ev.isDepth2, let cs = ev.components, !cs.isEmpty {
-            disclosure("\(item.item_id)-components", tr("含まれるコンポーネント（\(TrialOverview.componentSummary(cs))）", "Components (\(TrialOverview.componentSummary(cs)))")) {
+            disclosure("\(item.item_id)-components", tr("含まれるコンポーネント（\(TrialOverview.componentSummary(cs))）", "Components (\(TrialOverview.componentSummary(cs)))"), defaultOpen: cs.count <= 6) {
                 ForEach(cs) { c in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(c.kind).font(.ui(11, design: .monospaced)).foregroundColor(.secondary)
+                        Text(TrialOverview.componentLabel(c.kind)).font(.ui(11)).foregroundColor(.secondary)
+                            .frame(width: TrialTheme.scaled(76), alignment: .leading)
                         Text(c.name).font(.ui(12.5, weight: .medium)).textSelection(.enabled)
                         Text(c.source).font(.ui(11, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
                     }
@@ -913,6 +914,8 @@ struct TrialDetailPane: View {
         let rest = ev.plan.filter { $0.index != primary?.index }
         // 別物は、別の囲みにする（判定・通信の指定・入れ方の実行・見本の実行）。1 つの固まりに見えないように
         return VStack(alignment: .leading, spacing: 12) {
+        // 何も試していないうちは、結果の枠を出さない
+        if TrialOverview.installs(d.runList) != .untried || TrialOverview.works(d.runList) != .untried {
         VStack(alignment: .leading, spacing: 8) {
         Text(tr("試した結果", "Trial result")).font(.ui(12, weight: .semibold)).foregroundColor(.secondary)
         HStack(alignment: .top, spacing: 12) {
@@ -920,8 +923,10 @@ struct TrialDetailPane: View {
             // サーバー起動のボタンが 1 つも出ないときは、案内しない
             verdict(tr("動作", "Run"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : ev.plan.contains(where: { TrialRules.showServeButton(runnableInSandbox: $0.runnableInSandbox, command: $0.command) }) ? tr("未確認（サーバーは「サーバーとして動かす」で確かめられます）", "Not verified (servers can be checked with \"Run as a server…\")") : tr("確かめていません（入れ方が、入れるだけのコマンドのため）", "Not verified (the install options only install)"))
         }
-        if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
         }
+        }
+        if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
+        else if primary == nil { note(tr("この道具では試せません", "This tool can't try it")) }
         if let e = primary {
             card(tr("コンテナで試す", "Try in a container"), outlined: true) {
                 planRow(item, e, injectionLevel: ev.injection.level)
@@ -932,8 +937,14 @@ struct TrialDetailPane: View {
                 }
             }
             if let s = ev.sample {
+                let latest = TrialRules.latestSampleRun(d.runList)
+                let install = ev.plan.first(where: { $0.index == s.install_index })?.command
+                if latest == nil && !(s.ok && s.install_index != nil && s.command != nil && install != nil) {
+                    note(tr("見本のファイルでは試せません: \(s.reason ?? "")", "Can't try with a sample file: \(s.reason ?? "")"))
+                } else {
                 card(tr("見本のファイルで試す", "Try with a sample file"), outlined: true) {
-                    sampleRow(item, s, installCommand: ev.plan.first(where: { $0.index == s.install_index })?.command, latest: TrialRules.latestSampleRun(d.runList))
+                    sampleRow(item, s, installCommand: install, latest: latest)
+                }
                 }
             }
         } else if !rest.isEmpty {
@@ -993,11 +1004,14 @@ struct TrialDetailPane: View {
             if ev.risks.isEmpty {
                 Text(tr("評価が挙げたリスクは、ありません（安全という意味ではありません）", "The evaluation listed no risks (this does not mean it is safe)")).font(.ui(12)).foregroundColor(.secondary)
             }
-            if !ev.risks.isEmpty {
-                disclosure("\(item.item_id)-risks", tr("注意点 \(ev.risks.count) 件", "\(ev.risks.count) points to check")) {
-                    ForEach(Array(TrialOverview.sortedRisks(ev.risks).enumerated()), id: \.offset) { i, r in
-                        riskRow(item, i, r)
-                    }
+            // 重い種類は、閉じずに出す。ほかは、畳む
+            let risks = Array(TrialOverview.sortedRisks(ev.risks).enumerated())
+            let heavy = risks.filter { TrialOverview.isHeavyRisk($0.element.kind) }
+            let light = risks.filter { !TrialOverview.isHeavyRisk($0.element.kind) }
+            ForEach(heavy, id: \.offset) { i, r in riskRow(item, i, r) }
+            if !light.isEmpty {
+                disclosure("\(item.item_id)-risks", heavy.isEmpty ? tr("注意点 \(light.count) 件", "\(light.count) point\(light.count == 1 ? "" : "s") to check") : tr("ほかの注意点 \(light.count) 件", "\(light.count) more point\(light.count == 1 ? "" : "s") to check")) {
+                    ForEach(light, id: \.offset) { i, r in riskRow(item, i, r) }
                 }
             }
         }
@@ -1007,7 +1021,7 @@ struct TrialDetailPane: View {
     private func riskRow(_ item: TrialListItem, _ i: Int, _ r: TrialDetail.Evaluation.Risk) -> some View {
         let key = "\(item.item_id)-risk-\(i)"
         let open = opened.contains(key)
-        let heavy = ["install_script", "hook", "credentials"].contains(r.kind)
+        let heavy = TrialOverview.isHeavyRisk(r.kind)
         return VStack(alignment: .leading, spacing: 4) {
             Button(action: { toggle(key) }) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1070,8 +1084,9 @@ struct TrialDetailPane: View {
         .overlay(RoundedRectangle(cornerRadius: TrialTheme.radiusLarge, style: .continuous).strokeBorder(outlined ? TrialTheme.controlBorder : Color.clear, lineWidth: 1))
     }
 
-    private func disclosure<C: View>(_ key: String, _ title: String, @ViewBuilder _ body: () -> C) -> some View {
-        let open = opened.contains(key)
+    /// defaultOpen の畳みは、初めから開く（押すと反転する）
+    private func disclosure<C: View>(_ key: String, _ title: String, defaultOpen: Bool = false, @ViewBuilder _ body: () -> C) -> some View {
+        let open = defaultOpen != opened.contains(key)
         return VStack(alignment: .leading, spacing: 8) {
             Button(action: { toggle(key) }) {
                 HStack(spacing: 6) {

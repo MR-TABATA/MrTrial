@@ -8,6 +8,8 @@ MrTrial is a small macOS app (with a CLI) that reads a repository's README and s
 
 The window, the CLI messages and the AI evaluation are in Japanese when your Mac is set to Japanese, and in English otherwise (`MRTRIAL_LANG=ja|en` overrides).
 
+![MrTrial showing a Scrutiny result: what a plugin adds, and its install command (demo data)](docs/images/scrutiny-en.png)
+
 ## What it does
 
 1. **Collect** repository URLs or Claude Code `/plugin marketplace add` lines, or search GitHub, read each README, and pick from the results.

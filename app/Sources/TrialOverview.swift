@@ -101,6 +101,20 @@ enum TrialOverview {
         }.joined(separator: tr("・", " · "))
     }
 
+    /// 1 件の行に出す、種類の呼び名。知らない種類は「その他」
+    static func componentLabel(_ kind: String) -> String {
+        switch kind {
+        case "skill": return tr("スキル", "Skill")
+        case "command": return tr("コマンド", "Command")
+        case "agent": return tr("エージェント", "Agent")
+        case "hook": return tr("フック", "Hook")
+        case "mcp_server": return tr("MCP サーバー", "MCP server")
+        default: return tr("その他", "Other")
+        }
+    }
+
+    static func isHeavyRisk(_ kind: String) -> Bool { ["install_script", "hook", "credentials"].contains(kind) }
+
     static func riskLabel(_ kind: String) -> String {
         ["install_script": tr("入れる時に動く", "Runs on install"), "hook": tr("自動で動く", "Runs by itself"), "credentials": tr("認証情報", "Credentials"), "network": tr("通信", "Network"), "other": tr("その他", "Other")][kind] ?? kind
     }
