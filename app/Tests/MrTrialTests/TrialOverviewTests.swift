@@ -29,11 +29,20 @@ final class TrialOverviewTests: XCTestCase {
                           evaluated: evaluated, kind: nil, summary: nil, injection_level: nil, problem: nil, runs: runs)
         }
         XCTAssertEqual(TrialOverview.listLabel(item("fetched", evaluated: false)), TrialStatus.label("fetched"))
-        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true)), "入る ？　動く ？")
+        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true)), TrialStatus.label("evaluated"), "何も試していなければ、状態の名前")
         let direct = TrialListItem.RunMark(id: 1, mode: "direct", status: "ok", ready_ms: nil)
-        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true, runs: [direct])), "入る ✓　動く ？")
+        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true, runs: [direct])), "インストール ✓　動作")
         let bad = TrialListItem.RunMark(id: 2, mode: "serve", status: "failed", ready_ms: nil)
-        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true, runs: [bad])), "入る ✗　動く ✗")
+        XCTAssertEqual(TrialOverview.listLabel(item("evaluated", evaluated: true, runs: [bad])), "インストール ✗　動作 ✗")
+    }
+
+    func testComponentSummaryCountsByKindInAFixedOrder() {
+        func c(_ k: String) -> TrialDetail.Evaluation.Component {
+            try! JSONDecoder().decode(TrialDetail.Evaluation.Component.self, from: Data(#"{"kind":"\#(k)","name":"n","source":"s"}"#.utf8))
+        }
+        XCTAssertEqual(TrialOverview.componentSummary([c("mcp_server"), c("skill"), c("skill")]), "スキル 2・MCP サーバー 1")
+        XCTAssertEqual(TrialOverview.componentSummary([c("hook"), c("weird"), c("other")]), "フック 1・その他 2", "知らない種類は、その他に数える")
+        XCTAssertEqual(TrialOverview.componentSummary([]), "")
     }
 
     func testExplainSpeaksOnlyAboutKnownForms() {
@@ -58,6 +67,17 @@ final class TrialOverviewTests: XCTestCase {
         for s in [[], ["markdown"], ["topic:cli"], ["markdown", "editor"], ["o/r", "editor"], ["a/b/c"]] {
             XCTAssertFalse(TrialRules.isRegistration(s), "\(s)")
         }
+    }
+
+    /// 画面に見せる検索語と、実際に送る検索語は、同じもの（見せたものと違うものを送らない）
+    func testReviewQueryShownIsTheQuerySent() {
+        for ja in [true, false] {
+            let q = TrialRules.reviewQuery(repo: "anomalyco/opencode", japanese: ja)!
+            let u = TrialRules.reviewSearchURL(repo: "anomalyco/opencode", japanese: ja)!
+            XCTAssertEqual(URLComponents(url: u, resolvingAgainstBaseURL: false)?.queryItems?.first?.value, q)
+        }
+        XCTAssertEqual(TrialRules.reviewQuery(repo: "anomalyco/opencode", japanese: true), "\"opencode\" anomalyco 使ってみた 評判")
+        XCTAssertNil(TrialRules.reviewQuery(repo: "bad", japanese: false))
     }
 
     func testReviewSearchURL() {

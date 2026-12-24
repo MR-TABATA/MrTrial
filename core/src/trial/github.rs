@@ -89,16 +89,16 @@ pub struct Limits {
     pub max_listing: usize,
     /// 窓で読むための、利用者の言語（`ja`・`zh-Hant-TW` など）。その言語の README があれば、表示用に 1 件だけ足す
     pub readme_lang: Option<String>,
-    /// 評価 2: 設定・説明のファイル（`.mcp.json`・`skills/*/SKILL.md`・`commands/*.md`・`agents/*.md`）を、必ず読む候補に足す。
-    /// コードは読まない。評価 1（既定）では、足さない
+    /// 精査: 設定・説明のファイル（`.mcp.json`・`skills/*/SKILL.md`・`commands/*.md`・`agents/*.md`）を、必ず読む候補に足す。
+    /// コードは読まない。一読（既定）では、足さない
     pub required_reads: bool,
 }
 
-/// 評価 2 の、読むファイル数の上限（実在のプラグイン 4 件の測定から。`plugin-eval/design.md` の決めたこと 18。評価 1 の 12 件は変えない）
+/// 精査の、読むファイル数の上限（実在のプラグイン 4 件の測定から。`plugin-eval/design.md` の決めたこと 18。一読の 12 件は変えない）
 pub const DEPTH2_MAX_FILES: usize = 40;
 
 impl Limits {
-    /// 評価 2 の上限: 件数は `DEPTH2_MAX_FILES`、1 ファイル・合計の大きさは評価 1 と同じ。設定・説明のファイルを必ず読む候補に足す
+    /// 精査の上限: 件数は `DEPTH2_MAX_FILES`、1 ファイル・合計の大きさは一読と同じ。設定・説明のファイルを必ず読む候補に足す
     pub fn depth2() -> Self {
         Limits { max_files: DEPTH2_MAX_FILES, required_reads: true, ..Limits::default() }
     }
@@ -309,7 +309,7 @@ fn nested_manifest_priority(lower_path: &str) -> Option<u32> {
     Some(6)
 }
 
-/// 評価 2 で、必ず読む候補にする設定・説明のファイル（プラグインの根の直下の決まった名前だけ。コードは含めない）。
+/// 精査で、必ず読む候補にする設定・説明のファイル（プラグインの根の直下の決まった名前だけ。コードは含めない）。
 /// - `.mcp.json`: 宣言（`hooks/hooks.json` と同じ順）
 /// - `skills/<名前>/SKILL.md`・`commands/<名前>.md`・`agents/<名前>.md`: 説明。ほかの候補（README・マニフェスト・宣言・フックのスクリプト・Dockerfile・LICENSE）の後
 ///
@@ -327,7 +327,7 @@ fn required_read_priority(lower: &str) -> Option<u32> {
     }
 }
 
-/// 評価 1 の結果の表示用: ファイル一覧（`listing`）にあるのに、読んでいない、評価 2 の必須読みのファイル（`required_read_priority` に当たるもの）。
+/// 一読の結果の表示用: ファイル一覧（`listing`）にあるのに、読んでいない、精査の必須読みのファイル（`required_read_priority` に当たるもの）。
 /// 一覧は、先頭の `max_listing` 件までなので、これより多い可能性がある。一覧の並びのまま
 pub fn unread_required_reads(listing: &[String], read: &[FetchedFile]) -> Vec<String> {
     listing
@@ -337,13 +337,13 @@ pub fn unread_required_reads(listing: &[String], read: &[FetchedFile]) -> Vec<St
         .collect()
 }
 
-/// 読む候補の優先度。小さいほど先。候補でなければ `None`。評価 1（`required_reads` なし）の候補（試験用の短い形）。
+/// 読む候補の優先度。小さいほど先。候補でなければ `None`。一読（`required_reads` なし）の候補（試験用の短い形）。
 #[cfg(test)]
 fn priority(path: &str) -> Option<u32> {
     priority_with(path, false)
 }
 
-/// `required_reads`（評価 2）のときは、設定・説明のファイル（`required_read_priority`）も候補にする。評価 1 の候補は、そのまま
+/// `required_reads`（精査）のときは、設定・説明のファイル（`required_read_priority`）も候補にする。一読の候補は、そのまま
 fn priority_with(path: &str, required_reads: bool) -> Option<u32> {
     let lower = path.to_ascii_lowercase();
     if required_reads {
@@ -828,7 +828,7 @@ pub mod tests {
         assert_eq!(priority("src/main.rs"), None);
     }
 
-    /// 評価 2 の必須読み: 設定・説明のファイルだけを、根の決まった名前で拾う。評価 1 では、拾わない
+    /// 精査の必須読み: 設定・説明のファイルだけを、根の決まった名前で拾う。一読では、拾わない
     #[test]
     fn required_reads_pick_only_named_config_and_description_files_at_the_root() {
         for (path, want) in [
@@ -846,11 +846,11 @@ pub mod tests {
         ] {
             assert_eq!(priority_with(path, true), None, "{path} は、必須読みの対象ではない");
         }
-        // 評価 1: 足さない（今までの候補だけ）
+        // 一読: 足さない（今までの候補だけ）
         for path in [".mcp.json", "skills/a/SKILL.md", "commands/x.md", "agents/x.md"] {
             assert_eq!(priority_with(path, false), None, "{path}");
         }
-        // 評価 1 の候補は、評価 2 でも、同じ優先度
+        // 一読の候補は、精査でも、同じ優先度
         for path in ["README.md", ".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/session-start", "package.json", "LICENSE", "packages/x/package.json"] {
             assert_eq!(priority_with(path, true), priority(path), "{path}");
         }
@@ -866,7 +866,7 @@ pub mod tests {
         assert_eq!(d2.max_listing, d1.max_listing);
     }
 
-    /// 評価 2: 上限（40 件）を超えた分は、読まずに、名前と理由つきで残る。README・マニフェスト・宣言・フックのスクリプトが先で、説明のファイルは後
+    /// 精査: 上限（40 件）を超えた分は、読まずに、名前と理由つきで残る。README・マニフェスト・宣言・フックのスクリプトが先で、説明のファイルは後
     #[test]
     fn depth2_selects_required_reads_after_the_core_files_and_reports_what_it_did_not_read() {
         let entry = |p: &str| TreeEntry { path: p.into(), size: 10 };
@@ -887,14 +887,14 @@ pub mod tests {
         assert_eq!(skipped_paths.first().copied(), Some("skills/s33/SKILL.md"));
         assert_eq!(skipped_paths.last().copied(), Some("skills/s44/SKILL.md"));
         assert!(skipped.iter().all(|s| s.reason.contains("40")), "上限の件数を理由に書く: {:?}", skipped[0].reason);
-        // 評価 1 の上限では、説明のファイルは、候補にならない
+        // 一読の上限では、説明のファイルは、候補にならない
         let (c1, s1, t1) = select_files(&entries, &Limits::default());
         let p1: Vec<&str> = c1.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(p1, ["README.md", ".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/s.sh"]);
         assert!(s1.is_empty() && !t1);
     }
 
-    /// 評価 2 の取得: 説明のファイルは取りに行き、コードは取りに行かない。評価 1 では、どちらも取りに行かない
+    /// 精査の取得: 説明のファイルは取りに行き、コードは取りに行かない。一読では、どちらも取りに行かない
     #[test]
     fn depth2_fetch_reads_description_files_but_never_code() {
         let (mut http, repo) = fake_repo();
@@ -927,7 +927,7 @@ pub mod tests {
                 assert!(!calls.iter().any(|u| u.contains(no)), "{no} は取りに行かない");
             }
         }
-        // 評価 1: README だけ（説明のファイルは取りに行かない）
+        // 一読: README だけ（説明のファイルは取りに行かない）
         http.calls.lock().unwrap().clear();
         let r1 = fetch_repo(&http, &repo, &Limits::default()).unwrap();
         assert_eq!(r1.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["README.md"]);

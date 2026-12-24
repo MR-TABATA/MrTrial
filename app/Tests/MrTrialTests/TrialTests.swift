@@ -242,7 +242,7 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.evalSheet?.running, true)
     }
 
-    // 評価 2 へ進む: 取得（LLM を呼ばない）→ 予定の確認 → 確認のあとだけ LLM。深さは、最後まで 2
+    // 精査へ進む: 取得（LLM を呼ばない）→ 予定の確認 → 確認のあとだけ LLM。深さは、最後まで 2
     func testContinuingToDepth2FetchesFirstAndOnlyCallsTheLLMAfterConfirmation() throws {
         let core = FakeCore(); reply(core)
         let base = core.autoReply!
@@ -251,7 +251,7 @@ final class TrialViewModelTests: XCTestCase {
         vm.continueToDepth2(try item())
         let fetch = core.calls.first(where: { $0.contains("fetch") })
         XCTAssertNotNil(fetch)
-        XCTAssertTrue(fetch!.joined(separator: " ").contains("--depth 2"), "取得は、評価 2 の深さで")
+        XCTAssertTrue(fetch!.joined(separator: " ").contains("--depth 2"), "取得は、精査の深さで")
         XCTAssertEqual(core.count(containing: "--yes"), 0, "取得と予定の表示では、LLM を呼ばない")
         let preview = core.calls.first(where: { $0.contains("--summary-only") })
         XCTAssertNotNil(preview)
@@ -277,7 +277,7 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(core.count(containing: "--yes"), 0)
     }
 
-    // 評価 1 は、今までどおり、深さを指定しない
+    // 一読は、今までどおり、深さを指定しない
     func testDepth1EvalNeverPassesADepth() throws {
         let core = FakeCore(); reply(core)
         let vm = makeVM(core)
@@ -287,7 +287,7 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.evalSheet?.depth, 1)
     }
 
-    // core の JSON の、評価の深さ・足すもの・読んでいないファイルを、窓が読める。古い core（フィールドなし）は、評価 1 として読む
+    // core の JSON の、評価の深さ・コンポーネント・読んでいないファイルを、窓が読める。古い core（フィールドなし）は、一読として読む
     func testDetailDecodesDepthComponentsAndUnreadFiles() throws {
         let old = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.utf8))
         XCTAssertEqual(old.evaluation?.isDepth2, false)
@@ -536,5 +536,25 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.detailTab, .runs, "同じ品目を選び直しても、タブは、そのまま")
         vm.select(2)
         XCTAssertEqual(vm.detailTab, .overview, "別の品目では、概要に戻る")
+    }
+}
+
+final class PlanAllowTests: XCTestCase {
+    /// 画面に出す通信先と、起動・コピーに付く --allow が、同じコマンドから決まる
+    func testLaunchAndCopyCarryTheDestinationsOfTheChosenCommand() throws {
+        let json = String(showSample.dropLast()) + #","runs":[],"egress_tools":[{"name":"pip","hosts":["pypi.org"]},{"name":"npm","hosts":["registry.npmjs.org"]}]}"#
+        let core = FakeCore()
+        core.autoReply = { args in args.first == "launch-script" ? (true, "/x/r.command\n") : nil }
+        let vm = TrialViewModel(core: core, dbPath: nil, opener: { _ in true }, isExecutable: { _ in true }, keys: FakeKeys())
+        vm.detail = try JSONDecoder().decode(TrialDetail.self, from: Data(json.utf8))
+        let item = TrialListItem(item_id: 1, session_id: 1, repo: "fixture/node-demo", url: "u", status: "evaluated", created_at: "",
+                                 evaluated: true, kind: nil, summary: nil, injection_level: nil, problem: nil, runs: nil)
+        XCTAssertEqual(vm.planAllow(item: item, index: 3), ["pip"])
+        XCTAssertTrue(vm.approvalCommand(item: item, index: 0).hasSuffix("run 1 --pick 0 --allow npm"))
+        vm.runInTerminal(item, index: 3)
+        XCTAssertEqual(core.calls.last, ["launch-script", "1", "--pick", "3", "--allow", "pip"])
+        vm.busy = nil
+        vm.runSampleInTerminal(item, index: 3)
+        XCTAssertEqual(core.calls.last, ["launch-script", "1", "--pick", "3", "--allow", "pip", "--sample"])
     }
 }

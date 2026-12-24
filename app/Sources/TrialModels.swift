@@ -101,7 +101,7 @@ struct TrialDetail: Decodable {
         let plan: [Plan]
         /// 評価の深さ（1＝README が中心、2＝設定・説明のファイルも読んだ）。古い core には無い（＝1）
         let depth: Int?
-        /// 評価 2 の、足すもの（スキル・コマンド・エージェント・フック・MCP サーバー）。評価 1・古い core には無い
+        /// 精査の、含まれるコンポーネント（スキル・コマンド・エージェント・フック・MCP サーバー）。一読・古い core には無い
         struct Component: Decodable, Identifiable {
             let kind: String
             let name: String
@@ -109,7 +109,7 @@ struct TrialDetail: Decodable {
             var id: String { "\(kind)|\(name)|\(source)" }
         }
         let components: [Component]?
-        /// 評価 1 の結果で、一覧にあるのに読んでいない設定・説明のファイル。古い core には無い
+        /// 一読の結果で、一覧にあるのに読んでいない設定・説明のファイル。古い core には無い
         let unread_config_files: [String]?
         var isDepth2: Bool { (depth ?? 1) >= 2 }
     }

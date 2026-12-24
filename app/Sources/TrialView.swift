@@ -246,6 +246,8 @@ struct TrialDetailPane: View {
                                            sha: d.fetch?.ref_sha ?? "",
                                            openOnGitHub: { vm.openOnGitHub(item) })
                                     .id(item.item_id)
+                            } else if vm.detailTab == .reviews {
+                                reviewsTab(item)
                             } else {
                                 content(item, d)
                             }
@@ -311,7 +313,6 @@ struct TrialDetailPane: View {
                 note(tr("評価のあとに、取得し直しています。下の内容は、評価に使った取得のものです。", "Fetched again after this evaluation. The content below is what the evaluation used."))
             }
             whatItDoes(item, ev)
-            depthSection(item, ev)
             containerSection(item, d, ev)
             riskSection(item, d, ev)
             moreSection(item, ev)
@@ -324,7 +325,7 @@ struct TrialDetailPane: View {
                 note(tr("まだ取得していません。「取得」で、GitHub から README などを読み取ります（読み取りだけ）。", "Not fetched yet. Press Fetch to read the README and more from GitHub (read only)."))
             }
         }
-        if let f = d.fetch { disclosure("\(item.item_id)-fetch", tr("取得した内容（\(f.files.count) ファイル）", "Fetched content (\(f.files.count) files)")) { fetchSection(f) } }
+        if let f = d.fetch { disclosure("\(item.item_id)-fetch", tr("読んだファイル（\(f.files.count)）", "Files read (\(f.files.count))")) { fetchSection(f) } }
         if !d.history.isEmpty {
             disclosure("\(item.item_id)-history", tr("評価の履歴（\(d.history.count) 版）", "Evaluation history (\(d.history.count))")) { historySection(d.history) }
         }
@@ -340,6 +341,7 @@ struct TrialDetailPane: View {
                              badge: d.runList.isEmpty ? nil : String(d.runList.count),
                              live: TrialRules.liveRun(d.runList) != nil,
                              accessibility: TrialRules.runsTabLabel(d.runList)),
+            TrialTabItem(tag: TrialViewModel.DetailTab.reviews, title: tr("Web の評判", "Web reviews"), icon: "text.bubble"),
         ])
     }
 
@@ -418,7 +420,7 @@ struct TrialDetailPane: View {
                 if let s = spec {
                     let key = "serve-\(item.item_id)-\(e.index)"
                     Button(action: { vm.copy(vm.approvalCommand(item: item, index: e.index, serve: s), key: key) }) {
-                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コンテナ実行用のコマンドをコピー", "Copy container run command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
+                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コマンドをコピー", "Copy command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(TrialButtonStyle(tone: .quiet))
                 }
@@ -570,29 +572,39 @@ struct TrialDetailPane: View {
         }
     }
 
-    /// 見本データで動かす（概要の、入れ方の下）
-    private func sampleRow(_ item: TrialListItem, _ s: TrialDetail.Evaluation.Sample, installCommand: String?, picker: some View, latest: TrialDetail.Run?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if s.ok, let index = s.install_index, let command = s.command {
-                Text(tr("インストールのあと、コンテナの中で実行するコマンド", "Command run in the container after installing")).font(.ui(11)).foregroundColor(.secondary)
-                Text(command).font(.ui(12, design: .monospaced)).textSelection(.enabled)
-                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
-                note(TrialRules.sampleEgressHint(installCommand: installCommand, chosen: vm.allowList(TrialViewModel.sampleKey(item))))
-                picker
+    /// 見本のファイルで試す。インストールから自分でやり直す（上のカードの結果は使わない）ので、2 段の手順として並べる
+    private func sampleRow(_ item: TrialListItem, _ s: TrialDetail.Evaluation.Sample, installCommand: String?, latest: TrialDetail.Run?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if s.ok, let index = s.install_index, let command = s.command, let install = installCommand {
+                let opened = vm.planAllow(item: item, index: index)
+                // 動かす段のコマンドそのものが uvx のときだけ、PyPI は開けたままになる（core の決まりと同じ）
+                let keepsPyPI = opened.contains("uvx") && (command.hasPrefix("uvx ") || command.hasPrefix("uv tool run "))
+                sampleStep(1, install, network: opened.map(TrialRules.egressLabel).joined(separator: " / "))
+                sampleStep(2, command, network: keepsPyPI ? "PyPI" : "")
                 Button(action: { vm.runSampleInTerminal(item, index: index) }) {
-                    Label(tr("コンテナで見本を処理…", "Process a sample in container…"), systemImage: "doc.badge.gearshape")
+                    Label(tr("インストールして見本を処理…", "Install and process a sample…"), systemImage: "doc.badge.gearshape")
                 }
                 .buttonStyle(TrialButtonStyle(tone: .primary))
                 .disabled(vm.isBusy)
-                Text(tr("渡すのは見本のファイルだけです。できたかどうかは、結果を見て判断してください。", "Only the sample file is passed in. Judge from the results whether it did the job."))
-                    .font(.ui(11)).foregroundColor(.secondary)
             } else {
                 Text(tr("試せない: \(s.reason ?? "")", "Can't try: \(s.reason ?? "")")).font(.ui(11.5)).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let r = latest { latestSample(r) }
         }
+    }
+
+    /// 手順の 1 段: 番号・コマンド・その段で開ける通信先
+    private func sampleStep(_ number: Int, _ command: String, network: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("\(number)").font(.ui(11.5, weight: .semibold)).foregroundColor(.secondary)
+            Text(command).font(.ui(12, design: .monospaced)).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(tr("通信先: \(network.isEmpty ? "なし" : network)", "Network: \(network.isEmpty ? "none" : network)"))
+                .font(.ui(11.5)).foregroundColor(.secondary)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
     }
 
     /// 直近の見本の実行: いつ・どう終わったか・できたファイル
@@ -635,63 +647,60 @@ struct TrialDetailPane: View {
         .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
     }
 
-    /// 入れ方の 1 件: コマンド → 何をするか → 注意 → ボタン の順
-    private func planRow(_ item: TrialListItem, _ e: TrialDetail.Evaluation.Plan, injectionLevel: String, picker: (any View)? = nil) -> some View {
+    /// 入れ方の 1 件: コマンド（枠）→ 注意（橙の帯）→ 操作（通信の許可とボタン）の 3 段
+    private func planRow(_ item: TrialListItem, _ e: TrialDetail.Evaluation.Plan, injectionLevel: String) -> some View {
         let key = "\(item.item_id)-\(e.index)"
+        let previewKey = "preview-\(key)"
         let runButton = TrialRules.showRunButton(runnableInSandbox: e.runnableInSandbox)
         let serveButton = TrialRules.showServeButton(runnableInSandbox: e.runnableInSandbox, command: e.command)
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(e.runnableInSandbox ? tr("コンテナの中で実行するコマンド", "Command to run inside the container") : tr("README などに書かれたコマンド", "Command from the README or other files"))
-                .font(.ui(11)).foregroundColor(.secondary)
-            Text(e.command)
-                .font(.ui(12, design: .monospaced)).textSelection(.enabled)
-                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
-                .help(tr("\(e.source) に書かれているコマンド", "Command written in \(e.source)"))
-            if let what = TrialOverview.explain(e.command) { Text(what).font(.ui(12)) }
-            ForEach(e.canRun ? e.reasons + e.notes : e.reasons, id: \.self) { r in
-                Label(tr("\(e.canRun ? "注意" : "実行できない理由"): \(r)", "\(e.canRun ? "Caution" : "Why it can't run"): \(r)"), systemImage: icon(e.status))
-                    .font(.ui(11.5)).foregroundColor(color(e.status))
+        let source = tr("\(e.source) に書かれているコマンド", "Command written in \(e.source)")
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(e.command)
+                        .font(.ui(13, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help([TrialOverview.explain(e.command), source].compactMap { $0 }.joined(separator: "\n"))
+                    if e.canRun {
+                        Button(action: { vm.copy(vm.approvalCommand(item: item, index: e.index), key: key); opened.insert(previewKey) }) {
+                            Image(systemName: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(TrialButtonStyle(tone: .quiet))
+                        .help(tr("コマンドをコピー", "Copy command"))
+                    }
+                }
+                if opened.contains(previewKey) { copyPreview(vm.approvalCommand(item: item, index: e.index)) }
             }
-            if e.runnableInSandbox && injectionLevel != "none" {
-                Text(tr("injection の疑いがあります。評価が歪められている可能性があるので、端末の承認の画面でコマンドを確かめてから y と答えてください。", "Injection is suspected. The evaluation may be distorted, so check the command on the Terminal approval screen before you answer y."))
-                    .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(TrialTheme.streamSurface))
+
+            cautionLines(e, injectionLevel: injectionLevel)
+
             if e.canRun && !e.runnableInSandbox {
                 Text(tr("この入れ方は、窓から実行できません（隔離のイメージが無い言語です）", "This can't be run from here (no sandbox image for this language)"))
                     .font(.ui(11.5)).foregroundColor(.secondary)
             }
-            if e.canRun, let p = picker { AnyView(p) }
             if e.canRun {
                 HStack(spacing: 8) {
                     // 入力欄を開いている間は、同じような実行ボタンを 2 つ並べない
                     if runButton && !(vm.serveDraft?.itemId == item.item_id && vm.serveDraft?.index == e.index) {
                         Button(action: { vm.runInTerminal(item, index: e.index) }) {
-                            Label(tr("コンテナで実行…", "Run in container…"), systemImage: "terminal")
+                            Label(tr("インストールを試す…", "Try the install…"), systemImage: "terminal")
                         }
                         .buttonStyle(TrialButtonStyle(tone: .primary))
                         .disabled(vm.isBusy)
                         .help(tr("端末を開きます。承認は、その端末で行います（y と答えたときだけ、隔離の中で実行します）", "Opens a Terminal where you approve it (runs in the sandbox only if you answer y)"))
                         if serveButton {
                             Button(action: { vm.openServeForm(item, index: e.index) }) {
-                                Label(tr("コンテナでサーバー起動…", "Start server in container…"), systemImage: "network")
+                                Label(tr("サーバーとして動かす…", "Run as a server…"), systemImage: "network")
                             }
                             .buttonStyle(TrialButtonStyle(tone: .secondary))
                             .disabled(vm.isBusy)
                             .help(tr("このコマンドを、サーバーとして起動します（この Mac の 127.0.0.1 だけに公開）。ポートを入れて、端末で承認します", "Start this command as a server (published only on this Mac's 127.0.0.1). Enter the port and approve in Terminal"))
                         }
                     }
-                    Button(action: { vm.copy(vm.approvalCommand(item: item, index: e.index), key: key) }) {
-                        Label(vm.copiedKey == key ? tr("コピーしました", "Copied") : tr("コンテナ実行用のコマンドをコピー", "Copy container run command"), systemImage: vm.copiedKey == key ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(TrialButtonStyle(tone: .quiet))
+                    if e.runnableInSandbox { destinations(item, index: e.index) }
                 }
-                if runButton {
-                    Text(tr("ボタンを押すと端末が開きます。y と答えると、使い捨てのコンテナで実行します。", "The button opens a Terminal. It runs in a disposable container only if you answer y."))
-                        .font(.ui(11)).foregroundColor(.secondary)
-                }
-                copyPreview(vm.approvalCommand(item: item, index: e.index))
             }
             if let d = vm.serveDraft, d.itemId == item.item_id, d.index == e.index, serveButton {
                 serveForm(item, e, d)
@@ -699,45 +708,43 @@ struct TrialDetailPane: View {
         }
     }
 
-    /// 外向きの通信を開ける道具のボタン（押したものだけ・その実行の間だけ。初期は全部オフ。覚えない）。
-    /// 宛先は、core が返した表（唯一の根拠）をそのまま見せる。最終の承認は、端末の承認の画面で行う
-    private func egressPicker(key: String, hint: String?) -> some View {
-        let tools = vm.detail?.egress_tools ?? []
-        let chosen = vm.allowList(key)
-        return VStack(alignment: .leading, spacing: 4) {
-            if !tools.isEmpty {
-                Text(tr("外向きの通信は、指定したもの以外はすべて閉じられます", "All outbound traffic is closed except what you select")).font(.ui(11)).foregroundColor(.secondary)
-                HStack(spacing: 6) {
-                    ForEach(tools) { t in
-                        let on = chosen.contains(t.name)
-                        Button(action: { vm.toggleAllow(key, t.name) }) {
-                            Label(TrialRules.egressLabel(t.name), systemImage: on ? "checkmark.circle.fill" : "circle")
-                        }
-                        .buttonStyle(TrialButtonStyle(tone: on ? .primary : .secondary))
-                        .disabled(vm.isBusy)
-                        .help(tr("開ける宛先: ", "Hosts to open: ") + t.hosts.joined(separator: " / "))
-                    }
-                }
-                if let h = hint { note(h) }
-                if !chosen.isEmpty {
-                    ForEach(tools.filter { chosen.contains($0.name) }) { t in
-                        Text("\(TrialRules.egressLabel(t.name)) … \(t.hosts.joined(separator: " / "))（443 番だけ）").font(.ui(11, design: .monospaced)).textSelection(.enabled)
-                    }
-                    if chosen.contains("uvx") {
-                        Text(tr("⚠ 動かす段のコマンドそのものが uvx のときだけ、動かす間も PyPI の宛先は開けたままです（承認画面に出ます）", "⚠ Only when a command in the run phase is itself uvx do the PyPI hosts stay open while it runs (shown on the approval screen)"))
-                            .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text(tr("開けたホストへは、中身が何でも届きます。見えるのはホスト名だけです。最後の承認は、端末の画面で行います。", "Anything can be sent to a host you open; only host names are visible. You give the final approval in the Terminal."))
-                        .font(.ui(11)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+    /// 注意の帯（理由と injection の疑い）。補足（notes）は、帯にせず、小さい灰色の 1 行。帯は橙で 2 行まで（全文は、マウスを乗せると出る）。injection の疑いは、切れないように先に置く
+    @ViewBuilder
+    private func cautionLines(_ e: TrialDetail.Evaluation.Plan, injectionLevel: String) -> some View {
+        let injection = e.runnableInSandbox && injectionLevel != "none"
+        let reasons = e.reasons
+        let notes = e.canRun ? e.notes.joined(separator: tr("／", " / ")) : ""
+        let lines = (injection ? [tr("injection の疑い。端末の画面でコマンドを確かめてから y を", "Injection suspected. Check the command in Terminal before answering y")] : [])
+            + (reasons.isEmpty ? [] : [(e.canRun ? "" : tr("実行できない: ", "Can't run: ")) + reasons.joined(separator: tr("／", " / "))])
+        if !lines.isEmpty {
+            let tint = e.canRun ? TrialTheme.warning : color(e.status)
+            Label(lines.joined(separator: "\n"), systemImage: "exclamationmark.triangle.fill")
+                .font(.ui(12, weight: .medium)).foregroundColor(tint)
+                .lineLimit(2)
+                .help(lines.joined(separator: "\n"))
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: TrialTheme.radiusSmall, style: .continuous).fill(tint.opacity(0.12)))
+        }
+        if !notes.isEmpty {
+            Text(notes).font(.ui(11)).foregroundColor(.secondary).lineLimit(2).help(notes)
         }
     }
 
-    /// 実行の通信の記録（ボタンを押した実行だけ）。拒否したホストを、その場では開けない。次の実行で、どのボタンを押せばよいかだけを案内する
+    /// このコマンドで開ける通信先。表示だけ（選ばせない）。ホスト名は、マウスを乗せると出る
+    private func destinations(_ item: TrialListItem, index: Int) -> some View {
+        let names = vm.planAllow(item: item, index: index)
+        let hosts = (vm.detail?.egress_tools ?? []).filter { names.contains($0.name) }.flatMap(\.hosts)
+        let list = names.isEmpty ? tr("なし", "none") : names.map(TrialRules.egressLabel).joined(separator: " / ")
+        return Text(tr("このコマンドでの通信先: \(list)", "Network for this command: \(list)"))
+            .font(.ui(11.5)).foregroundColor(.secondary)
+            .help(hosts.isEmpty ? tr("外向きの通信は、すべて閉じます", "All outbound traffic is closed") : hosts.joined(separator: " / "))
+    }
+
+    /// 実行の通信の記録（ボタンを押した実行だけ）。拒否したホストを、その場では開けない。要る通信先の名前だけを案内する
     private func egressRecord(_ eg: TrialDetail.Run.Egress) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(tr("通信の記録（押したボタン: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", "))）", "Outbound traffic (buttons pressed: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", ")))")).font(.ui(11.5, weight: .semibold))
+            Text(tr("通信の記録（開けた道具: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", "))）", "Outbound traffic (opened for: \(eg.tools.map(TrialRules.egressLabel).joined(separator: ", ")))")).font(.ui(11.5, weight: .semibold))
             if eg.entries.isEmpty { note(tr("通信はありませんでした", "There was no traffic")) }
             ForEach(eg.entries) { e in
                 let allow = e.verdict == "allow"
@@ -751,8 +758,7 @@ struct TrialDetailPane: View {
                 note(tr("拒否の種類が多すぎて、新しい拒否 \(eg.dropped) 件は、記録していません", "Too many kinds of denials; \(eg.dropped) new denials were not recorded"))
             }
             if !eg.suggest.isEmpty {
-                Text(tr("拒否したホストを開けるなら、次の実行で「\(eg.suggest.map(TrialRules.egressLabel).joined(separator: "」「"))」を押してください（この実行では、開けていません）", "To open the denied hosts, press \"\(eg.suggest.map(TrialRules.egressLabel).joined(separator: "\", \""))\" on the next run (nothing was opened during this run)"))
-                    .font(.ui(11.5, weight: .medium)).foregroundColor(TrialTheme.warning).fixedSize(horizontal: false, vertical: true)
+                note(tr("拒否したホストには、\(eg.suggest.map(TrialRules.egressLabel).joined(separator: " / ")) の通信先が要ります。窓では開けられません（コマンドラインの --allow で指定できます）", "The denied hosts need \(eg.suggest.map(TrialRules.egressLabel).joined(separator: " / ")). The window can't open them (use --allow on the command line)"))
             }
             if !eg.uncovered.isEmpty {
                 note(tr("どのボタンにも無いホスト（この版では、開ける方法がありません）: \(eg.uncovered.joined(separator: ", "))", "Hosts no button covers (this version has no way to open them): \(eg.uncovered.joined(separator: ", "))"))
@@ -801,43 +807,9 @@ struct TrialDetailPane: View {
     private func historySection(_ h: [TrialDetail.History]) -> some View {
         section(tr("評価の履歴", "Evaluation history")) {
             ForEach(h) { r in
-                Text(tr("版 \(r.version)\((r.depth ?? 1) >= 2 ? "（評価 2）" : "")・\(r.created_at)・\(r.ok ? "成功" : "失敗")\(r.injection_level.map { "・injection: \($0)" } ?? "")\(r.cost_usd.map { "・\($0) USD" } ?? "")", "v\(r.version)\((r.depth ?? 1) >= 2 ? " (evaluation 2)" : "") · \(r.created_at) · \(r.ok ? "OK" : "Failed")\(r.injection_level.map { " · injection: \($0)" } ?? "")\(r.cost_usd.map { " · \($0) USD" } ?? "")"))
+                Text(tr("版 \(r.version)\((r.depth ?? 1) >= 2 ? "（精査）" : "")・\(r.created_at)・\(r.ok ? "成功" : "失敗")\(r.injection_level.map { "・injection: \($0)" } ?? "")\(r.cost_usd.map { "・\($0) USD" } ?? "")", "v\(r.version)\((r.depth ?? 1) >= 2 ? " (Scrutiny)" : "") · \(r.created_at) · \(r.ok ? "OK" : "Failed")\(r.injection_level.map { " · injection: \($0)" } ?? "")\(r.cost_usd.map { " · \($0) USD" } ?? "")"))
                     .font(.ui(11, design: .monospaced))
                     .foregroundColor(r.ok ? .secondary : TrialTheme.danger)
-            }
-        }
-    }
-
-    // MARK: 評価の深さ（評価 1 から評価 2 へ進む・評価 2 の足すもの）
-
-    /// 評価 2 の結果: 何を読んだ評価かと、足すものの一覧。評価 1 の結果: 読んでいない設定・説明のファイルがあるときだけ、評価 2 へ進む操作
-    @ViewBuilder
-    private func depthSection(_ item: TrialListItem, _ ev: TrialDetail.Evaluation) -> some View {
-        if ev.isDepth2 {
-            note(tr("評価 2: README に加えて、設定・説明のファイル（スキル・コマンド・エージェント・MCP サーバーなど）も読んだ評価です。コードは読んでいません。", "Evaluation 2: besides the README, it also read the settings and description files (skills, commands, agents, MCP servers…). Code was not read."))
-            if let cs = ev.components, !cs.isEmpty {
-                disclosure("\(item.item_id)-components", tr("足すもの（読んだファイルから・\(cs.count) 件）", "What it adds (from the files read, \(cs.count))")) {
-                    ForEach(cs) { c in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(c.kind).font(.ui(11, design: .monospaced)).foregroundColor(.secondary)
-                            Text(c.name).font(.ui(12.5, weight: .medium)).textSelection(.enabled)
-                            Text(c.source).font(.ui(11, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
-                        }
-                    }
-                }
-            }
-        } else if let unread = ev.unread_config_files, !unread.isEmpty {
-            card(tr("まだ読んでいない設定・説明のファイル（\(unread.count) 件）", "Settings and description files not read yet (\(unread.count))"), outlined: true) {
-                Text(tr("この評価は README が中心で、次のファイルは読んでいません。", "This evaluation is README-centred and did not read these files."))
-                    .font(.ui(12)).foregroundColor(.secondary)
-                ForEach(Array(unread.prefix(5)), id: \.self) { Text($0).font(.ui(11, design: .monospaced)).textSelection(.enabled) }
-                if unread.count > 5 { Text(tr("ほか \(unread.count - 5) 件", "and \(unread.count - 5) more")).font(.ui(11)).foregroundColor(.secondary) }
-                Button(action: { vm.continueToDepth2(item) }) {
-                    Label(tr("設定・説明ファイルも読んで評価する（評価 2）", "Evaluate with the settings and description files (evaluation 2)"), systemImage: "doc.text.magnifyingglass")
-                }
-                .buttonStyle(TrialButtonStyle(tone: .secondary))
-                .disabled(vm.isBusy)
-                .help(tr("GitHub から設定・説明のファイルを読み取り（LLM は呼びません）、評価の予定を出します。LLM を呼ぶのは、予定を確認したあとだけです。コードは読みません", "Reads the settings and description files from GitHub (no LLM call), then shows the plan. The LLM is called only after you confirm. Code is not read"))
             }
         }
     }
@@ -849,9 +821,14 @@ struct TrialDetailPane: View {
         let features = ev.features ?? []
         // 要約は 2 文まで（2 文目に、誰向け・どう使うかが来る）
         let (head, more) = TrialOverview.lead(ev.summary, sentences: 2)
-        return card(tr("何ができるか", "What you can do")) {
+        // 評価の深さの印。説明は、印にマウスを乗せたときだけ（画面に、説明の文を置かない）
+        let badge: (text: String, help: String) = ev.isDepth2
+            ? (tr("精査", "Scrutiny"), tr("精査: README に加えて、設定・説明のファイル（スキル・コマンド・エージェント・MCP サーバーなど）も読んだ評価です。コードは読んでいません。", "Scrutiny: besides the README, it also read the settings and description files (skills, commands, agents, MCP servers…). Code was not read."))
+            : (tr("一読", "Glance"), tr("一読: README が中心の評価です。設定・説明のファイルは、読んでいない場合があります。コードは読んでいません。", "Glance: a README-centred evaluation. Settings and description files may not have been read. Code was not read."))
+        return card(tr("何ができるか", "What you can do"), badge: badge) {
             Text(opened.contains(key) ? ev.summary : head).font(.ui(13)).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .help(features.isEmpty ? tr("「再評価」すると、箇条書き・始めるのに要るもの・動く場所が出ます（LLM を呼びます）", "Re-evaluate to get bullet points, what you need to start, and where it runs (calls the LLM)") : "")
             ForEach(features, id: \.self) { f in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(tr("・", "•")).foregroundColor(.secondary)
@@ -861,19 +838,63 @@ struct TrialDetailPane: View {
             }
             fact(tr("始めるのに要るもの", "To get started"), ev.start_needs ?? [])
             fact(tr("動く場所", "Runs on"), ev.platforms ?? [])
-            if features.isEmpty {
-                note(tr("「再評価」すると、箇条書き・始めるのに要るもの・動く場所が出ます（LLM を呼びます）。", "Re-evaluate to get bullet points, what you need to start, and where it runs (calls the LLM)."))
-            }
+            depthLines(item, ev)
+            // 道具は、1 行に。評判の検索は、メニューに 1 つにまとめる
             HStack(spacing: 14) {
                 if more { link(opened.contains(key) ? tr("閉じる", "Close") : tr("続きを読む", "Read more")) { toggle(key) } }
-                link(tr("README を読む", "Read the README")) { vm.detailTab = .readme }
+                Spacer(minLength: 0)
             }
-            HStack(spacing: 14) {
-                Text(tr("Web の評判", "Web reviews")).font(.ui(11.5)).foregroundColor(.secondary)
-                if !AppText.english { link(tr("日本語で検索 ↗", "Search in Japanese ↗")) { vm.openReviewSearch(item, japanese: true) } }
-                link(tr("英語で検索 ↗", "Search ↗")) { vm.openReviewSearch(item, japanese: false) }
+        }
+    }
+
+    /// 「Web の評判」タブ。何が外へ出るか（検索語）を見せてから、押したときだけ、ブラウザで開く
+    private func reviewsTab(_ item: TrialListItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            card(tr("Web の評判", "Web reviews")) {
+                Text(tr("ブラウザで Google の検索結果を開きます。MrTrial は、結果を読みません。", "Opens Google search results in your browser. MrTrial does not read the results."))
+                    .font(.ui(12.5)).fixedSize(horizontal: false, vertical: true)
+                Text(tr("Google に送られるのは、リポジトリ名と持ち主の名前の検索語だけです。", "Only a search with the repository and owner names is sent to Google."))
+                    .font(.ui(11.5)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach([true, false].filter { !AppText.english || !$0 }, id: \.self) { ja in
+                    if let q = TrialRules.reviewQuery(repo: item.repo, japanese: ja) {
+                        HStack(spacing: 10) {
+                            Button(action: { vm.openReviewSearch(item, japanese: ja) }) {
+                                Label(ja ? tr("日本語で検索", "Search in Japanese") : tr("英語で検索", "Search in English"), systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(TrialButtonStyle(tone: .secondary))
+                            Text(q).font(.ui(11, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
             }
-            .help(tr("ブラウザで Google の検索結果を開きます（リポジトリ名と持ち主の名前が、検索語として送られます）", "Opens Google search results in your browser (the repository and owner names are sent as search words)"))
+        }
+    }
+
+    /// 精査の「含まれるコンポーネント」と、一読の「未読の設定・説明ファイル」。枠の中の、細い 1 行だけ
+    @ViewBuilder
+    private func depthLines(_ item: TrialListItem, _ ev: TrialDetail.Evaluation) -> some View {
+        if ev.isDepth2, let cs = ev.components, !cs.isEmpty {
+            disclosure("\(item.item_id)-components", tr("含まれるコンポーネント（\(TrialOverview.componentSummary(cs))）", "Components (\(TrialOverview.componentSummary(cs)))")) {
+                ForEach(cs) { c in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(c.kind).font(.ui(11, design: .monospaced)).foregroundColor(.secondary)
+                        Text(c.name).font(.ui(12.5, weight: .medium)).textSelection(.enabled)
+                        Text(c.source).font(.ui(11, design: .monospaced)).foregroundColor(.secondary).textSelection(.enabled)
+                    }
+                }
+            }
+        } else if !ev.isDepth2, let unread = ev.unread_config_files, !unread.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text.magnifyingglass").font(.ui(11)).foregroundColor(.secondary)
+                Text(tr("未読の設定・説明ファイルが \(unread.count) 件", "\(unread.count) settings/description files not read"))
+                    .font(.ui(11.5)).foregroundColor(.secondary)
+                    .help(unread.prefix(8).joined(separator: "\n") + (unread.count > 8 ? "\n…" : ""))
+                Button(action: { vm.continueToDepth2(item) }) { Text(tr("精査する", "Scrutinize")).font(.ui(11.5, weight: .medium)) }
+                    .buttonStyle(TrialButtonStyle(tone: .secondary))
+                    .disabled(vm.isBusy)
+                    .help(tr("GitHub から設定・説明のファイルを読み取り（LLM は呼びません）、評価の予定を出します。LLM を呼ぶのは、予定を確認したあとだけです。コードは読みません", "Reads the settings and description files from GitHub (no LLM call), then shows the plan. The LLM is called only after you confirm. Code is not read"))
+            }
         }
     }
 
@@ -892,31 +913,32 @@ struct TrialDetailPane: View {
         let rest = ev.plan.filter { $0.index != primary?.index }
         // 別物は、別の囲みにする（判定・通信の指定・入れ方の実行・見本の実行）。1 つの固まりに見えないように
         return VStack(alignment: .leading, spacing: 12) {
-        card(tr("コンテナで使えるか", "Works in a container?")) {
-            verdict(tr("入る", "Installs"), TrialOverview.installs(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("まだ試していません", "Not tried yet"))
+        VStack(alignment: .leading, spacing: 8) {
+        Text(tr("試した結果", "Trial result")).font(.ui(12, weight: .semibold)).foregroundColor(.secondary)
+        HStack(alignment: .top, spacing: 12) {
+            verdict(tr("インストール", "Install"), TrialOverview.installs(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : tr("未試行", "Not tried"))
             // サーバー起動のボタンが 1 つも出ないときは、案内しない
-            verdict(tr("動く", "Runs"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : ev.plan.contains(where: { TrialRules.showServeButton(runnableInSandbox: $0.runnableInSandbox, command: $0.command) }) ? tr("まだ確かめていません（サーバーは「コンテナでサーバー起動…」で確かめられます）", "Not verified yet (servers can be checked with \"Start server in container…\")") : tr("確かめていません（入れ方が、入れるだけのコマンドのため）", "Not verified (the install options only install)"))
-            if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
+            verdict(tr("動作", "Run"), TrialOverview.works(d.runList), d.runList, untried: primary == nil ? tr("この道具では試せません", "This tool can't try it") : ev.plan.contains(where: { TrialRules.showServeButton(runnableInSandbox: $0.runnableInSandbox, command: $0.command) }) ? tr("未確認（サーバーは「サーバーとして動かす」で確かめられます）", "Not verified (servers can be checked with \"Run as a server…\")") : tr("確かめていません（入れ方が、入れるだけのコマンドのため）", "Not verified (the install options only install)"))
+        }
+        if ev.plan.isEmpty { note(tr("README から、入れるコマンドが見つかりませんでした。", "No install command was found in the README.")) }
         }
         if let e = primary {
-            card(tr("入れ方を実行する", "Run the install"), outlined: true) {
-                planRow(item, e, injectionLevel: ev.injection.level, picker: egressPicker(key: TrialViewModel.planKey(item), hint: TrialRules.planEgressHint(command: e.command)))
-                Text(tr("使い捨てのコンテナの中で実行します。この Mac には入りません。終わるとコンテナは削除されます。", "Runs in a throwaway container. Nothing is installed on this Mac. The container is deleted afterwards."))
-                    .font(.ui(11.5)).foregroundColor(.secondary)
+            card(tr("コンテナで試す", "Try in a container"), outlined: true) {
+                planRow(item, e, injectionLevel: ev.injection.level)
                 if !rest.isEmpty {
-                    disclosure("\(item.item_id)-plans", tr("ほかの入れ方（\(rest.count) 件）", "Other ways to install (\(rest.count))")) {
+                    disclosure("\(item.item_id)-plans", tr("ほかのコマンド（\(rest.count) 件）", "Other commands (\(rest.count))")) {
                         ForEach(rest) { e in planRow(item, e, injectionLevel: ev.injection.level) }
                     }
                 }
             }
             if let s = ev.sample {
-                card(tr("見本データで動かす", "Try with a sample file"), outlined: true) {
-                    sampleRow(item, s, installCommand: ev.plan.first(where: { $0.index == s.install_index })?.command, picker: egressPicker(key: TrialViewModel.sampleKey(item), hint: nil), latest: TrialRules.latestSampleRun(d.runList))
+                card(tr("見本のファイルで試す", "Try with a sample file"), outlined: true) {
+                    sampleRow(item, s, installCommand: ev.plan.first(where: { $0.index == s.install_index })?.command, latest: TrialRules.latestSampleRun(d.runList))
                 }
             }
         } else if !rest.isEmpty {
-            card(tr("入れ方", "Install"), outlined: true) {
-                disclosure("\(item.item_id)-plans", tr("ほかの入れ方（\(rest.count) 件）", "Other ways to install (\(rest.count))")) {
+            card(tr("コマンド", "Commands"), outlined: true) {
+                disclosure("\(item.item_id)-plans", tr("ほかのコマンド（\(rest.count) 件）", "Other commands (\(rest.count))")) {
                     ForEach(rest) { e in planRow(item, e, injectionLevel: ev.injection.level) }
                 }
             }
@@ -924,22 +946,31 @@ struct TrialDetailPane: View {
         }
     }
 
+    /// 状態の 1 枚のタイル（入る／動く）。横に 2 枚並べる
     private func verdict(_ title: String, _ check: TrialOverview.Check, _ runs: [TrialDetail.Run], untried: String) -> some View {
         let mark: String, color: Color, text: String
         switch check {
         case .yes(let id):
-            mark = "checkmark.circle.fill"; color = TrialTheme.success; text = evidence(id, runs, tr("成功", "OK"), showReady: title == tr("動く", "Runs"))
+            mark = "checkmark.circle.fill"; color = TrialTheme.success; text = evidence(id, runs, tr("成功", "OK"), showReady: title == tr("動作", "Run"))
         case .failed(let id):
             mark = "xmark.octagon.fill"; color = TrialTheme.danger; text = evidence(id, runs, tr("失敗", "Failed"), showReady: false)
         case .untried:
             mark = "questionmark.circle"; color = .secondary; text = untried
         }
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: mark).font(.ui(14)).foregroundColor(color)
-            Text(title).font(.ui(14, weight: .semibold)).frame(width: TrialTheme.scaled(AppText.english ? 60 : 36), alignment: .leading)
-            Text(text).font(.ui(12)).foregroundColor(check == .untried ? .secondary : .primary)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if check != .untried { Image(systemName: mark).font(.ui(15)).foregroundColor(color) }
+                Text(title).font(.ui(14, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            Text(text).font(.ui(11.5)).foregroundColor(check == .untried ? .secondary : .primary)
+                .fixedSize(horizontal: false, vertical: true)
             if check != .untried { link(tr("記録", "Record")) { vm.detailTab = .runs } }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: TrialTheme.scaled(84), alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: TrialTheme.radiusLarge, style: .continuous).fill(TrialTheme.panelSurface))
+        .overlay(RoundedRectangle(cornerRadius: TrialTheme.radiusLarge, style: .continuous).strokeBorder(check == .untried ? Color.clear : color.opacity(0.45), lineWidth: 1))
     }
 
     private func evidence(_ id: Int, _ runs: [TrialDetail.Run], _ word: String, showReady: Bool) -> String {
@@ -951,7 +982,7 @@ struct TrialDetailPane: View {
 
     @ViewBuilder
     private func riskSection(_ item: TrialListItem, _ d: TrialDetail, _ ev: TrialDetail.Evaluation) -> some View {
-        card(tr("怪しくないか", "Is it suspicious?")) {
+        card(tr("安全面", "Safety")) {
             if let f = d.fetch {
                 let basis = TrialRules.readBasis(f.files.map(\.path))
                 Label(basis.text, systemImage: basis.narrow ? "exclamationmark.triangle.fill" : "doc.text")
@@ -963,7 +994,7 @@ struct TrialDetailPane: View {
                 Text(tr("評価が挙げたリスクは、ありません（安全という意味ではありません）", "The evaluation listed no risks (this does not mean it is safe)")).font(.ui(12)).foregroundColor(.secondary)
             }
             if !ev.risks.isEmpty {
-                disclosure("\(item.item_id)-risks", tr("気になる点 \(ev.risks.count) 件", "\(ev.risks.count) points to check")) {
+                disclosure("\(item.item_id)-risks", tr("注意点 \(ev.risks.count) 件", "\(ev.risks.count) points to check")) {
                     ForEach(Array(TrialOverview.sortedRisks(ev.risks).enumerated()), id: \.offset) { i, r in
                         riskRow(item, i, r)
                     }
@@ -1001,12 +1032,12 @@ struct TrialDetailPane: View {
         let rq = ev.requires
         let need = rq.runtimes.map { tr("ランタイム: \($0)", "Runtime: \($0)") } + rq.services.map { tr("サービス: \($0)", "Service: \($0)") } + rq.env_vars.map { tr("環境変数: \($0)", "Environment variable: \($0)") } + rq.notes
         if !need.isEmpty {
-            disclosure("\(item.item_id)-need", tr("必要なもの（\(need.count) 件）", "Requirements (\(need.count))")) {
+            disclosure("\(item.item_id)-need", tr("前提（\(need.count) 件）", "Requirements (\(need.count))")) {
                 ForEach(need, id: \.self) { Text(tr("・\($0)", "• \($0)")).font(.ui(12)).textSelection(.enabled) }
             }
         }
         if !ev.unknowns.isEmpty {
-            disclosure("\(item.item_id)-unknown", tr("分からないこと（\(ev.unknowns.count) 件）", "Unknowns (\(ev.unknowns.count))")) {
+            disclosure("\(item.item_id)-unknown", tr("未確認（\(ev.unknowns.count) 件）", "Unknowns (\(ev.unknowns.count))")) {
                 ForEach(ev.unknowns, id: \.self) { Text(tr("・\($0)", "• \($0)")).font(.ui(12)).textSelection(.enabled) }
             }
         }
@@ -1024,9 +1055,13 @@ struct TrialDetailPane: View {
             .buttonStyle(.plain)
     }
 
-    private func card<C: View>(_ title: String, outlined: Bool = false, @ViewBuilder _ body: () -> C) -> some View {
+    private func card<C: View>(_ title: String, outlined: Bool = false, badge: (text: String, help: String)? = nil, @ViewBuilder _ body: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.ui(14, weight: .semibold))
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.ui(14, weight: .semibold))
+                if let b = badge { chip(b.text, color: .secondary).help(b.help) }
+                Spacer(minLength: 0)
+            }
             body()
         }
         .padding(14)
@@ -1114,7 +1149,7 @@ struct EvalConfirmView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(sheet.depth >= 2 ? tr("評価 2 の確認：\(sheet.item.repo)", "Confirm evaluation 2: \(sheet.item.repo)") : tr("評価の確認：\(sheet.item.repo)", "Confirm evaluation: \(sheet.item.repo)")).font(.ui(14, weight: .semibold))
+            Text(sheet.depth >= 2 ? tr("精査の確認：\(sheet.item.repo)", "Confirm Scrutiny: \(sheet.item.repo)") : tr("評価の確認：\(sheet.item.repo)", "Confirm evaluation: \(sheet.item.repo)")).font(.ui(14, weight: .semibold))
             if (vm.evalSheet?.running ?? false) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

@@ -39,7 +39,7 @@ enum TrialRules {
         egressToolOrder.filter { selected.contains($0) }
     }
 
-    /// 入れ方のコマンドが使う道具（ヒントの文字を出すだけ。自動では押さない）。分からなければ nil
+    /// 入れ方のコマンドが使う道具。分からなければ nil
     static func hintTool(forCommand command: String) -> String? {
         let w = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         switch w.first ?? "" {
@@ -52,24 +52,13 @@ enum TrialRules {
         }
     }
 
-    /// 見本の行の説明。通信を開けるのは「インストールの段」だけで、動かす段（見本を処理するコマンド）は閉じる。
-    /// 推奨は、インストールのコマンドが使う道具から決める（無ければ、推奨は出さない）
-    /// 入れ方の行の説明。そのコマンドが使う道具を、指定してもらう（分からなければ出さない）
-    static func planEgressHint(command: String) -> String? {
-        guard let t = hintTool(forCommand: command) else { return nil }
-        let l = egressLabel(t)
-        return tr("\(l) を指定してください（この入れ方が \(l) を使います）", "Please select \(l) (this install uses it)")
-    }
-
-    static func sampleEgressHint(installCommand: String?, chosen: [String]) -> String {
-        let phase = tr("開けるのはインストールの間だけで、見本を処理するコマンドを動かす間は閉じます。", "Hosts are open only while installing; they are closed while the sample command runs.")
-        guard let c = installCommand else { return tr("新しいコンテナで始めます。", "Starts in a new container.") + "\n" + phase }
-        var first = tr("新しいコンテナで「\(c)」を実行します。", "Runs \"\(c)\" in a new container.")
-        // 実行のたびに新しいコンテナ。指定が無いと、インストールの段で失敗する
-        if let t = hintTool(forCommand: c), !chosen.contains(t) {
-            first += tr("下のボタンで \(egressLabel(t)) を指定してください。", " Select \(egressLabel(t)) with the buttons below.")
-        }
-        return first + "\n" + phase
+    /// 入れ方の実行で通信を開ける道具。コマンドから決める（選ばせない）。GitHub は、コマンドに github が出るか、
+    /// 先にリポジトリを取る docker build / compose のとき。core の表に無い道具は入れない
+    static func planTools(command: String, available: [String]) -> [String] {
+        let w = command.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var t = Set([hintTool(forCommand: command)].compactMap { $0 })
+        if command.lowercased().contains("github") || (w.first == "docker" && w.dropFirst().contains { $0 == "build" || $0 == "compose" }) { t.insert("github") }
+        return egressToolOrder.filter { t.contains($0) && available.contains($0) }
     }
 
     /// 「コンテナで実行…」のボタンを出すか。隔離で実行できれば出す。
@@ -231,11 +220,17 @@ enum TrialRules {
     }
 
     /// Web の評判を探す検索の URL（ブラウザで開くだけ）。リポジトリ名と持ち主で絞る
-    static func reviewSearchURL(repo: String, japanese: Bool) -> URL? {
+    /// 評判の検索に送る検索語（リポジトリ名と持ち主の名前だけ）。画面にも、そのまま見せる
+    static func reviewQuery(repo: String, japanese: Bool) -> String? {
         let parts = repo.split(separator: "/").map(String.init)
         guard parts.count == 2 else { return nil }
+        return "\"\(parts[1])\" \(parts[0]) \(japanese ? "使ってみた 評判" : "review")"
+    }
+
+    static func reviewSearchURL(repo: String, japanese: Bool) -> URL? {
+        guard let q = reviewQuery(repo: repo, japanese: japanese) else { return nil }
         var c = URLComponents(string: "https://www.google.com/search")
-        c?.queryItems = [URLQueryItem(name: "q", value: "\"\(parts[1])\" \(parts[0]) \(japanese ? "使ってみた 評判" : "review")")]
+        c?.queryItems = [URLQueryItem(name: "q", value: q)]
         return c?.url
     }
 

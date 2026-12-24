@@ -33,7 +33,7 @@ CREATE TRIGGER run_egress_no_delete BEFORE DELETE ON run_egress
 BEGIN SELECT RAISE(ABORT, 'run_egress は追記のみです'); END;
 ";
 
-/// 版 9: 評価の深さ（`evaluations.depth`）。1＝評価 1（README が中心。今の `eval`）、2＝評価 2（評価 1 ＋ 設定・説明ファイルの必須読み）。
+/// 版 9: 評価の深さ（`evaluations.depth`）。1＝一読（README が中心。今の `eval`）、2＝精査（一読＋ 設定・説明ファイルの必須読み）。
 /// 既存の評価は、すべて 1。`evaluations` は追記のみ（UPDATE・DELETE はトリガで拒否）だが、列の追加は、トリガに止められない
 const MIGRATION_V9: &str = "ALTER TABLE evaluations ADD COLUMN depth INTEGER NOT NULL DEFAULT 1;";
 
@@ -218,7 +218,7 @@ pub struct FetchMeta {
     /// 前の版の記録には、無い
     #[serde(default)]
     pub topics: Vec<String>,
-    /// 評価 2 の上限（設定・説明のファイルを必ず読む）で取った取得。前の版の記録には無い（＝評価 1 の取得）
+    /// 精査の上限（設定・説明のファイルを必ず読む）で取った取得。前の版の記録には無い（＝一読の取得）
     #[serde(default)]
     pub required_reads: bool,
 }
@@ -239,7 +239,7 @@ pub struct EvaluationRow {
     pub cost_usd: Option<f64>,
     pub ok: bool,
     pub error: Option<String>,
-    /// 評価の深さ。1＝評価 1（README が中心）、2＝評価 2（設定・説明ファイルの必須読みを足したもの）
+    /// 評価の深さ。1＝一読（README が中心）、2＝精査（設定・説明ファイルの必須読みを足したもの）
     pub depth: i64,
 }
 
@@ -321,7 +321,7 @@ pub struct NewEvaluation<'a> {
     pub cost_usd: Option<f64>,
     pub ok: bool,
     pub error: Option<&'a str>,
-    /// 評価の深さ（1＝評価 1、2＝評価 2）
+    /// 評価の深さ（1＝一読、2＝精査）
     pub depth: i64,
 }
 
@@ -591,7 +591,7 @@ impl TryDb {
         self.save_fetch_with(item_id, r, false)
     }
 
-    /// 取得を保存する。`required_reads` は、評価 2 の上限（`Limits::depth2()`）で取ったもの。評価 1 の取得と区別して残す
+    /// 取得を保存する。`required_reads` は、精査の上限（`Limits::depth2()`）で取ったもの。一読の取得と区別して残す
     pub fn save_fetch_with(&self, item_id: i64, r: &FetchResult, required_reads: bool) -> Result<i64> {
         let meta = FetchMeta {
             tree_truncated: r.tree_truncated,
@@ -624,7 +624,7 @@ impl TryDb {
                 params![fetch_id, f.path, f.bytes as i64, f.content],
             )?;
         }
-        // 評価 2 の取得は、品目の状態を下げない（評価済みの品目を「取得済み」に戻さない）。まだ取得していない品目だけ、取得済みにする
+        // 精査の取得は、品目の状態を下げない（評価済みの品目を「取得済み」に戻さない）。まだ取得していない品目だけ、取得済みにする
         tx.execute(
             "UPDATE items SET status = 'fetched' WHERE id = ?1 AND (?2 = 0 OR status IN ('registered', 'fetch_failed'))",
             params![item_id, required_reads as i64],
@@ -676,8 +676,8 @@ impl TryDb {
         self.query_fetch("item_id = ?1 ORDER BY id DESC LIMIT 1", item_id)
     }
 
-    /// 評価の深さに合う、最新の取得。深さ 2 は、評価 2 の上限で取ったもの（`required_reads`）、深さ 1 は、それ以外（前の版の記録を含む）。
-    /// 評価 1 が、評価 2 の取得（40 件）を読まないように、区別する
+    /// 評価の深さに合う、最新の取得。深さ 2 は、精査の上限で取ったもの（`required_reads`）、深さ 1 は、それ以外（前の版の記録を含む）。
+    /// 一読が、精査の取得（40 件）を読まないように、区別する
     pub fn latest_fetch_at_depth(&self, item_id: i64, depth: i64) -> Result<Option<FetchRow>> {
         let want = if depth >= 2 { 1 } else { 0 };
         self.query_fetch(
@@ -1007,9 +1007,9 @@ impl TryDb {
             .optional()?)
     }
 
-    /// 「主の評価」（決めたこと 20）: 評価 2 があれば最新の評価 2、なければ最新の評価 1。
+    /// 「主の評価」（決めたこと 20）: 精査があれば最新の精査、なければ最新の一読。
     /// ただし、**直近の評価（深さを問わない）が失敗のときは、その失敗**を返す（`latest_evaluation` と同じ使い方: 失敗は、直近として見え、前の成功は `main_ok_evaluation` に残る）。
-    /// 古い失敗は、あとの成功を隠さない（評価 2 が 1 回失敗したあとに、評価 1 が成功したら、主は、その成功）。
+    /// 古い失敗は、あとの成功を隠さない（精査が 1 回失敗したあとに、一読が成功したら、主は、その成功）。
     /// 画面・`report`・計画は、これを使う。評価を今保存した直後に、その版を読むときは、`latest_evaluation`（最新）を使う
     pub fn main_evaluation(&self, item_id: i64) -> Result<Option<EvaluationRow>> {
         let newest = self.latest_evaluation(item_id)?;
@@ -1019,8 +1019,8 @@ impl TryDb {
         })
     }
 
-    /// 「主の評価」のうち、成功したもの（読める結果があるもの）。評価 2 の成功があれば、あとの評価 1 の成功より優先する。
-    /// 評価 2 のやり直しが失敗しても、前の成功した評価 2 は、隠れない
+    /// 「主の評価」のうち、成功したもの（読める結果があるもの）。精査の成功があれば、あとの一読の成功より優先する。
+    /// 精査のやり直しが失敗しても、前の成功した精査は、隠れない
     pub fn main_ok_evaluation(&self, item_id: i64) -> Result<Option<EvaluationRow>> {
         Ok(self
             .conn
@@ -1339,7 +1339,7 @@ mod tests {
         assert_eq!((r.mode.as_str(), r.published_port, r.ready_ms, r.stop_reason.as_deref()), ("serve", Some(18080), Some(1200), Some("user")));
     }
 
-    /// 版 8 の古い DB（評価が入っている）は、移行で開き、既存の評価は depth = 1（評価 1）になる。追記のみは、移行後も守られる
+    /// 版 8 の古い DB（評価が入っている）は、移行で開き、既存の評価は depth = 1（一読）になる。追記のみは、移行後も守られる
     #[test]
     fn a_version_8_database_with_evaluations_is_upgraded_and_old_evaluations_are_depth_1() {
         let db = TryDb::open_in_memory().unwrap();
@@ -1381,7 +1381,7 @@ mod tests {
         assert_eq!(h.iter().map(|(_, e)| (e.version, e.depth)).collect::<Vec<_>>(), vec![(2, 2), (1, 1)]);
     }
 
-    /// 取得は、評価の深さで区別する。評価 1 は評価 2 の取得を読まず、評価 2 は評価 2 の取得だけを読む。前の版の記録（印なし）は、評価 1
+    /// 取得は、評価の深さで区別する。一読は精査の取得を読まず、精査は精査の取得だけを読む。前の版の記録（印なし）は、一読
     #[test]
     fn the_latest_fetch_is_chosen_by_depth() {
         let db = TryDb::open_in_memory().unwrap();
@@ -1389,20 +1389,20 @@ mod tests {
         let (item, _) = db.add_item(s, "https://github.com/o/r", "o/r").unwrap();
         assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_none());
         let d1_old = db.save_fetch(item, &fetched()).unwrap();
-        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none(), "評価 2 の取得が無ければ、無い");
+        assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none(), "精査の取得が無ければ、無い");
         let d2 = db.save_fetch_with(item, &fetched(), true).unwrap();
         let d1_new = db.save_fetch(item, &fetched()).unwrap();
         assert_eq!(db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id, d1_new);
         assert_eq!(db.latest_fetch_at_depth(item, 2).unwrap().unwrap().id, d2);
         assert!(db.latest_fetch_at_depth(item, 2).unwrap().unwrap().meta.required_reads);
         assert_eq!(db.latest_fetch(item).unwrap().unwrap().id, d1_new, "最新の取得（深さを問わない）は、今までどおり");
-        // 印のない記録（前の版）は、評価 1 の取得
+        // 印のない記録（前の版）は、一読の取得
         db.raw().execute("UPDATE fetches SET meta_json = json_remove(meta_json, '$.required_reads') WHERE id = ?1", [d2]).unwrap();
         assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none());
         assert!(!db.fetch_by_id(d1_old).unwrap().unwrap().meta.required_reads);
     }
 
-    /// 「主の評価」（決めたこと 20）: 評価 2 があれば最新の評価 2、なければ最新の評価 1。最新（`latest_evaluation`）は、深さを問わない
+    /// 「主の評価」（決めたこと 20）: 精査があれば最新の精査、なければ最新の一読。最新（`latest_evaluation`）は、深さを問わない
     #[test]
     fn the_main_evaluation_prefers_depth_2_over_a_newer_depth_1() {
         let db = TryDb::open_in_memory().unwrap();
@@ -1417,31 +1417,31 @@ mod tests {
         };
         assert!(db.main_evaluation(item).unwrap().is_none() && db.main_ok_evaluation(item).unwrap().is_none());
         add(item, fid, 1, true); // 版 1
-        add(item, fid, 2, true); // 版 2（評価 2）
-        add(item, fid, 1, true); // 版 3（あとの評価 1）
-        add(other, fid_o, 1, true); // 別の品目は、評価 1 だけ
+        add(item, fid, 2, true); // 版 2（精査）
+        add(item, fid, 1, true); // 版 3（あとの一読）
+        add(other, fid_o, 1, true); // 別の品目は、一読だけ
         assert_eq!(db.latest_evaluation(item).unwrap().unwrap().version, 3, "最新は、深さを問わない");
-        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "主は、評価 2");
+        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "主は、精査");
         assert_eq!(db.main_ok_evaluation(item).unwrap().unwrap().version, 2);
-        add(item, fid, 2, false); // 版 4: 評価 2 のやり直しが失敗
+        add(item, fid, 2, false); // 版 4: 精査のやり直しが失敗
         assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 4, "直近の失敗は、直近として見える");
-        assert_eq!(db.main_ok_evaluation(item).unwrap().unwrap().version, 2, "前の成功した評価 2 は、隠れない");
-        add(item, fid, 1, true); // 版 5: そのあとの評価 1 の成功
-        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "古い失敗（版 4）は、あとの成功を隠さない。主は、成功した評価 2");
-        // 評価 1 の成功の前に、評価 2 が失敗しただけの品目: 古い失敗は、新しい成功を隠さない
-        add(other, fid_o, 2, false); // 版 2: 評価 2 が失敗
+        assert_eq!(db.main_ok_evaluation(item).unwrap().unwrap().version, 2, "前の成功した精査は、隠れない");
+        add(item, fid, 1, true); // 版 5: そのあとの一読の成功
+        assert_eq!(db.main_evaluation(item).unwrap().unwrap().version, 2, "古い失敗（版 4）は、あとの成功を隠さない。主は、成功した精査");
+        // 一読の成功の前に、精査が失敗しただけの品目: 古い失敗は、新しい成功を隠さない
+        add(other, fid_o, 2, false); // 版 2: 精査が失敗
         assert!(!db.main_evaluation(other).unwrap().unwrap().ok, "直近が失敗なら、その失敗が見える");
-        assert_eq!(db.main_ok_evaluation(other).unwrap().unwrap().version, 1, "成功した評価 1 は、残る");
-        add(other, fid_o, 1, true); // 版 3: 評価 1 を取り直して成功
+        assert_eq!(db.main_ok_evaluation(other).unwrap().unwrap().version, 1, "成功した一読は、残る");
+        add(other, fid_o, 1, true); // 版 3: 一読を取り直して成功
         let m = db.main_evaluation(other).unwrap().unwrap();
         assert_eq!((m.ok, m.version, m.depth), (true, 3, 1), "新しい成功が、古い失敗に隠されない");
         let m = db.main_ok_evaluations().unwrap();
         assert_eq!((m.get(&item).unwrap().version, m.get(&item).unwrap().depth), (2, 2));
-        assert_eq!(m.get(&other).unwrap().depth, 1, "評価 1 だけの品目は、評価 1");
+        assert_eq!(m.get(&other).unwrap().depth, 1, "一読だけの品目は、一読");
         assert_eq!(m.len(), 2);
     }
 
-    /// 評価 2 の取得は、評価済みの品目の状態を下げない。まだ取得していない品目は、取得済みにする
+    /// 精査の取得は、評価済みの品目の状態を下げない。まだ取得していない品目は、取得済みにする
     #[test]
     fn a_depth_2_fetch_does_not_downgrade_the_item_status() {
         let db = TryDb::open_in_memory().unwrap();
@@ -1454,7 +1454,7 @@ mod tests {
         assert_eq!(db.get_item(done).unwrap().unwrap().status, "evaluated");
         assert_eq!(db.get_item(fresh).unwrap().unwrap().status, "fetched");
         db.save_fetch(done, &fetched()).unwrap();
-        assert_eq!(db.get_item(done).unwrap().unwrap().status, "fetched", "評価 1 の取得は、今までどおり");
+        assert_eq!(db.get_item(done).unwrap().unwrap().status, "fetched", "一読の取得は、今までどおり");
     }
 
     #[test]

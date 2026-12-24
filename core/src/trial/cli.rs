@@ -66,7 +66,7 @@ pub enum TryCmd {
         /// Also fetch the README in this language for display (not evaluated), e.g. ja / この言語の README があれば、表示用に取る（評価には使わない）。例: ja
         #[arg(long)]
         readme_lang: Option<String>,
-        /// 1 = evaluation 1 (README-centred, as before) / 2 = evaluation 2 (adds the settings and description files, never code) / 取得の深さ。1 は今までどおり、2 は設定・説明のファイルも読む（コードは読まない）
+        /// 1 = Glance (README-centred, as before) / 2 = Scrutiny (adds the settings and description files, never code) / 取得の深さ。1 は今までどおり、2 は設定・説明のファイルも読む（コードは読まない）
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..=2))]
         depth: i64,
     },
@@ -99,7 +99,7 @@ pub enum TryCmd {
         /// Time limit per item in seconds / 1 件あたりの制限時間（秒）
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
-        /// 1 = evaluation 1 (as before) / 2 = evaluation 2 (needs `mrtrial fetch --depth 2` first) / 評価の深さ。2 は、先に `mrtrial fetch --depth 2` が要る
+        /// 1 = Glance (as before) / 2 = Scrutiny (needs `mrtrial fetch --depth 2` first) / 評価の深さ。2 は、先に `mrtrial fetch --depth 2` が要る
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..=2))]
         depth: i64,
     },
@@ -409,17 +409,27 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
 
 /// 実行の承認。**端末でしか受け付けない**（`--yes` も、パイプも、使えない）。承認は、自動化しない。
 fn tty_confirm_strict(message: &str) -> Result<bool> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         bail!("{}", crate::tr!("実行の承認は、端末でしか行えません（`--yes` はありません）。何も実行していません", "Approving a run is only possible in a terminal (there is no `--yes`). Nothing was run"));
     }
-    eprint!("{}", message);
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+    ask_with_details(message, &mut std::io::stdin().lock(), &mut std::io::stderr())
 }
 
+/// 要点を出して聞く。`d` なら全文を出して、もう一度聞く。`y` / `yes` 以外は、実行しない
+fn ask_with_details(message: &str, input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write) -> Result<bool> {
+    let (summary, details) = message.split_once(crate::trial::run::DETAILS_MARK).unwrap_or((message, ""));
+    write!(out, "{summary}")?;
+    loop {
+        out.flush()?;
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        match line.trim().to_lowercase().as_str() {
+            "d" if !details.is_empty() => write!(out, "\n{details}")?,
+            a => return Ok(matches!(a, "y" | "yes")),
+        }
+    }
+}
 
 /// `--allow` の値（uvx・pip・npm・github）。ほかの名前は、受け付けない
 fn parse_tool(s: &str) -> std::result::Result<Tool, String> {
@@ -895,13 +905,13 @@ fn cmd_add(db: &TryDb, urls: &[String], note: &str, session: Option<i64>) -> Res
     Ok(())
 }
 
-/// 評価 1 の取得（今までの `fetch`）。試験用の短い形
+/// 一読の取得（今までの `fetch`）。試験用の短い形
 #[cfg(test)]
 fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>) -> Result<()> {
     cmd_fetch_at(db, http, session, again, only, readme_lang, 1)
 }
 
-/// 取得する。`depth` が 2 のときは、評価 2 の上限（`Limits::depth2()`）で取り、評価 1 の取得とは別に残す
+/// 取得する。`depth` が 2 のときは、精査の上限（`Limits::depth2()`）で取り、一読の取得とは別に残す
 fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>, depth: i64) -> Result<()> {
     let sid = resolve_session(db, session)?;
     let mut items = db.list_items(sid)?;
@@ -917,7 +927,7 @@ fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: boo
     for item in items {
         if depth >= 2 {
             if !again && db.latest_fetch_at_depth(item.id, 2)?.is_some() {
-                println!("{}", crate::tf!("  - [{}] {}（評価 2 の取得は済み。取り直すなら --again）", "  - [{}] {} (already fetched for evaluation 2. Use --again to fetch again)", item.id, item.repo));
+                println!("{}", crate::tf!("  - [{}] {}（精査の取得は済み。取り直すなら --again）", "  - [{}] {} (already fetched for Scrutiny. Use --again to fetch again)", item.id, item.repo));
                 continue;
             }
         } else if item.status != "registered" && item.status != "fetch_failed" && !again && db.latest_fetch_at_depth(item.id, 1)?.is_some() {
@@ -943,7 +953,7 @@ fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: boo
                 done += 1;
             }
             Err(e) => {
-                // 評価 2 の取得の失敗は、すでに取得か評価がある品目の状態を下げない（成功のときと同じ扱い）。まだ 1 度も取得できていない品目だけ、取得失敗にする
+                // 精査の取得の失敗は、すでに取得か評価がある品目の状態を下げない（成功のときと同じ扱い）。まだ 1 度も取得できていない品目だけ、取得失敗にする
                 if depth < 2 || db.latest_fetch(item.id)?.is_none() {
                     db.set_item_status(item.id, "fetch_failed")?;
                 }
@@ -964,7 +974,7 @@ fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: boo
     Ok(())
 }
 
-/// 評価の対象を決める。`depth` は評価の深さ（1＝評価 1、2＝評価 2）。その深さに合う、最新の取得を使う（評価 2 の取得が無い品目は、取得が無いものとして返す）
+/// 評価の対象を決める。`depth` は評価の深さ（1＝一読、2＝精査）。その深さに合う、最新の取得を使う（精査の取得が無い品目は、取得が無いものとして返す）
 pub fn plan_eval(db: &TryDb, session_id: i64, depth: i64) -> Result<(Vec<EvalTarget>, Vec<ItemRow>)> {
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     let mut targets = Vec::new();
@@ -1014,7 +1024,7 @@ pub struct EvalOpts {
     pub max_budget_usd: Option<f64>,
     pub program: String,
     pub timeout_secs: u64,
-    /// 評価の深さ（1＝評価 1、2＝評価 2。2 は、先に `fetch --depth 2` で取っておく）
+    /// 評価の深さ（1＝一読、2＝精査。2 は、先に `fetch --depth 2` で取っておく）
     pub depth: i64,
     /// 環境に API キーがあるか
     pub has_api_key: bool,
@@ -1044,7 +1054,7 @@ pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result
         }
         if targets.is_empty() {
             bail!("{}", if o.depth >= 2 {
-                crate::tf!("品目 {} は、評価 2 用の取得がありません。先に `mrtrial fetch --depth 2` を実行してください（何も送っていません）", "Item {} has no fetch for evaluation 2. Run `mrtrial fetch --depth 2` first (nothing was sent)", id)
+                crate::tf!("品目 {} は、精査用の取得がありません。先に `mrtrial fetch --depth 2` を実行してください（何も送っていません）", "Item {} has no fetch for Scrutiny. Run `mrtrial fetch --depth 2` first (nothing was sent)", id)
             } else {
                 crate::tf!("品目 {} は、まだ取得していません。先に取得してください（何も送っていません）", "Item {} is not fetched yet. Fetch it first (nothing was sent)", id)
             });
@@ -1052,14 +1062,14 @@ pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result
     }
     for it in &not_fetched {
         if o.depth >= 2 {
-            eprintln!("{}", crate::tf!("  - [{}] {}: 評価 2 用の取得が無いため、対象外（先に mrtrial fetch --depth 2）", "  - [{}] {}: no fetch for evaluation 2, so skipped (run mrtrial fetch --depth 2 first)", it.id, it.repo));
+            eprintln!("{}", crate::tf!("  - [{}] {}: 精査用の取得が無いため、対象外（先に mrtrial fetch --depth 2）", "  - [{}] {}: no fetch for Scrutiny, so skipped (run mrtrial fetch --depth 2 first)", it.id, it.repo));
         } else {
             eprintln!("{}", crate::tf!("  - [{}] {}: 未取得のため、対象外（先に mrtrial fetch）", "  - [{}] {}: not fetched, so skipped (run mrtrial fetch first)", it.id, it.repo));
         }
     }
     if targets.is_empty() {
         bail!("{}", if o.depth >= 2 {
-            crate::tr!("評価できる品目がありません（評価 2 用の取得がありません。先に `mrtrial fetch --depth 2`）", "Nothing to evaluate (nothing was fetched for evaluation 2; run `mrtrial fetch --depth 2` first)")
+            crate::tr!("評価できる品目がありません（精査用の取得がありません。先に `mrtrial fetch --depth 2`）", "Nothing to evaluate (nothing was fetched for Scrutiny; run `mrtrial fetch --depth 2` first)")
         } else {
             crate::tr!("評価できる品目がありません（取得済みのものがありません）", "Nothing to evaluate (nothing has been fetched)")
         });
@@ -1080,7 +1090,7 @@ pub async fn cmd_eval(db: &TryDb, o: &EvalOpts, confirm: &dyn Fn(&str) -> Result
     println!("{}", crate::tr!("  渡すもの: 取得したテキストだけ（道具・設定・秘密・ネットワークは、渡さない）", "  Passed: only the fetched text (no tools, settings, secrets or network)"));
     println!("{}", crate::tr!("  費用の見込み: 未計測（モデルと入力量で変わる）", "  Expected cost: not measured (depends on model and input size)"));
     if o.depth >= 2 {
-        println!("{}", crate::tr!("  評価の深さ: 2（評価 1 ＋ 設定・説明のファイルの必須読み。コードは読まない・実行しない）", "  Depth: 2 (evaluation 1 plus required reading of settings and description files; code is neither read nor run)"));
+        println!("{}", crate::tr!("  評価の深さ: 2（一読 ＋ 設定・説明のファイルの必須読み。コードは読まない・実行しない）", "  Depth: 2 (Glance plus required reading of settings and description files; code is neither read nor run)"));
     }
     println!("{}", crate::tf!("  評価スキーマの版: {}", "  Evaluation schema version: {}", schema_version_for(o.depth)));
     if o.summary_only {
@@ -1164,7 +1174,7 @@ pub fn render_list(db: &TryDb) -> Result<String> {
 fn describe_eval(e: &EvaluationRow) -> String {
     crate::tf!("版 {}{}  {}  {}  injection: {}{}{}", "version {}{}  {}  {}  injection: {}{}{}",
         e.version,
-        if e.depth >= 2 { crate::tr!("（評価 2）", " (evaluation 2)") } else { "" },
+        if e.depth >= 2 { crate::tr!("（精査）", " (Scrutiny)") } else { "" },
         e.created_at,
         e.model,
         e.injection_level.as_deref().unwrap_or("-"),
@@ -1374,7 +1384,7 @@ pub fn write_launch_script_serve(dir: &std::path::Path, exe: &std::path::Path, d
     }
     // 開いた端末には窓の環境が無いので、言語を書いて渡す
     let body = format!(
-        "#!/bin/zsh\n# {note}\nexport MRTRIAL_LANG={lang}\n{cmd}\ncode=$?\necho\necho \"{done}\"\nrm -f -- \"$0\"\n",
+        "#!/bin/zsh\n# {note}\nexport MRTRIAL_LANG={lang}\nprintf '\\033[H\\033[2J\\033[3J'\n{cmd}\ncode=$?\necho\necho \"{done}\"\nrm -f -- \"$0\"\n",
         note = crate::tr!(
             "MrTrial: 隔離での実行（承認は、この端末で行います。y と答えたときだけ、実行します）",
             "MrTrial: run in isolation (you approve in this terminal; it runs only if you answer y)"
@@ -1877,7 +1887,7 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
                     }
                 }
                 if !ev.components.is_empty() {
-                    writeln!(details, "{}", crate::tf!("**足すもの（読んだファイルから・{} 件）**:", "**Components (from the files read, {})**:", ev.components.len()))?;
+                    writeln!(details, "{}", crate::tf!("**含まれるコンポーネント（読んだファイルから・{} 件）**:", "**Components (from the files read, {})**:", ev.components.len()))?;
                     for c in &ev.components {
                         writeln!(details, "- {} `{}`（{}）", md_text(&c.kind), md_text(&c.name), md_text(&c.source))?;
                     }
@@ -1888,7 +1898,7 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
                     let unread = super::github::unread_required_reads(&db.fetch_by_id(e.fetch_id)?.map(|f| f.meta.listing).unwrap_or_default(), &eval_files);
                     if !unread.is_empty() {
                         let shown: Vec<String> = unread.iter().take(5).map(|p| format!("`{}`", md_text(p))).collect();
-                        writeln!(details, "{}", crate::tf!("※ 評価 1 は README が中心で、次の設定・説明のファイルを読んでいません（{} 件: {}{}）。読むには `mrtrial fetch --depth 2` のあと `mrtrial eval --depth 2`", "* Evaluation 1 is README-centred and did not read these settings and description files ({}: {}{}). To read them, run `mrtrial fetch --depth 2` then `mrtrial eval --depth 2`",
+                        writeln!(details, "{}", crate::tf!("※ 一読は README が中心で、次の設定・説明のファイルを読んでいません（{} 件: {}{}）。読むには `mrtrial fetch --depth 2` のあと `mrtrial eval --depth 2`", "* Glance is README-centred and did not read these settings and description files ({}: {}{}). To read them, run `mrtrial fetch --depth 2` then `mrtrial eval --depth 2`",
                             unread.len(), shown.join(crate::tr!("、", ", ")), if unread.len() > 5 { crate::tr!(" ほか", " and more") } else { "" }))?;
                         writeln!(details)?;
                     }
@@ -1981,7 +1991,7 @@ mod tests {
         (db, sid, item)
     }
 
-    /// 評価 2 用の取得（`skills/a/SKILL.md` を含む）に答える偽の HTTP
+    /// 精査用の取得（`skills/a/SKILL.md` を含む）に答える偽の HTTP
     fn http_with_a_skill() -> super::super::github::tests::FakeHttp {
         let (mut http, _) = fake_repo();
         let base = "https://api.github.com/repos/o/r";
@@ -1997,7 +2007,7 @@ mod tests {
         http
     }
 
-    /// `fetch --depth 2`: 評価 2 の取得を、評価 1 の取得とは別に残す。評価済みの品目の状態を下げない。済みのものは取り直さない（--again で取り直す）
+    /// `fetch --depth 2`: 精査の取得を、一読の取得とは別に残す。評価済みの品目の状態を下げない。済みのものは取り直さない（--again で取り直す）
     #[test]
     fn fetch_depth_2_is_kept_apart_and_does_not_downgrade_the_item() {
         let (db, sid, item) = setup();
@@ -2008,7 +2018,7 @@ mod tests {
         let d2 = db.latest_fetch_at_depth(item, 2).unwrap().unwrap();
         let paths: Vec<String> = db.fetch_files(d2.id).unwrap().into_iter().map(|f| f.path).collect();
         assert!(paths.contains(&"skills/a/SKILL.md".to_string()) && paths.contains(&".mcp.json".to_string()), "{paths:?}");
-        assert_eq!(db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id, d1, "評価 1 の取得は、そのまま");
+        assert_eq!(db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id, d1, "一読の取得は、そのまま");
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated", "評価済みを、取得済みに戻さない");
         // 済みのものは、取りに行かない
         let n = http.calls.lock().unwrap().len();
@@ -2018,7 +2028,7 @@ mod tests {
         assert!(http.calls.lock().unwrap().len() > n, "--again は取り直す");
     }
 
-    /// 評価 2 の取得を先にした品目も、評価 1 の取得は、飛ばされず取れる（状態が「取得済み」でも、評価 1 の取得が無ければ取る）
+    /// 精査の取得を先にした品目も、一読の取得は、飛ばされず取れる（状態が「取得済み」でも、一読の取得が無ければ取る）
     #[test]
     fn a_depth_2_fetch_first_does_not_stop_the_depth_1_fetch() {
         let db = TryDb::open_in_memory().unwrap();
@@ -2030,17 +2040,17 @@ mod tests {
         assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_none());
         let (http, _) = fake_repo();
         cmd_fetch(&db, &http, Some(sid), false, None, None).unwrap();
-        assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_some(), "評価 1 の取得も取れた");
+        assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_some(), "一読の取得も取れた");
         assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_some());
     }
 
-    /// `eval --depth 2`: 評価 2 の取得が無ければ、何も送らずに断り、次の手を示す。あれば、評価 2 の取得から評価し、結果（失敗も）を、深さ 2・版 4 で残す
+    /// `eval --depth 2`: 精査の取得が無ければ、何も送らずに断り、次の手を示す。あれば、精査の取得から評価し、結果（失敗も）を、深さ 2・版 4 で残す
     #[tokio::test]
     async fn eval_depth_2_needs_a_depth_2_fetch_and_records_depth_2() {
         let (db, sid, item) = setup();
         let never = |_: &str| -> Result<bool> { panic!("取得が無いときは、確認も求めない") };
         let e = cmd_eval(&db, &EvalOpts { depth: 2, ..opts(Some(sid), false, false, "/no/such/claude") }, &never).await.unwrap_err().to_string();
-        assert!(e.contains("fetch --depth 2") || e.contains("評価 2 用の取得"), "{e}");
+        assert!(e.contains("fetch --depth 2") || e.contains("精査用の取得"), "{e}");
         let e = cmd_eval(&db, &EvalOpts { item: Some(item), depth: 2, ..opts(Some(sid), false, false, "/no/such/claude") }, &never).await.unwrap_err().to_string();
         assert!(e.contains("fetch --depth 2"), "{e}");
         assert!(db.latest_evaluation(item).unwrap().is_none(), "何も記録しない");
@@ -2053,12 +2063,12 @@ mod tests {
         assert!(e.contains("評価に失敗"), "{e}");
         let row = db.latest_evaluation(item).unwrap().unwrap();
         assert_eq!((row.ok, row.depth, row.schema_version), (false, 2, 4));
-        // 評価 1 は、今までの取得で、今までどおり
+        // 一読は、今までの取得で、今までどおり
         let (t1, _) = plan_eval(&db, sid, 1).unwrap();
         assert!(!t1[0].prompt.contains("skills/a/SKILL.md"));
     }
 
-    /// 評価 1 の結果には、一覧にあるのに読んでいない設定・説明のファイルがあるときだけ、その名前と件数を出す（`report`・窓用の JSON）。評価 2 の結果・無いときは、出さない
+    /// 一読の結果には、一覧にあるのに読んでいない設定・説明のファイルがあるときだけ、その名前と件数を出す（`report`・窓用の JSON）。精査の結果・無いときは、出さない
     #[test]
     fn depth_1_results_name_the_unread_config_files_only_when_there_are_some() {
         let (db, sid, item, fid) = seeded_without_evaluation();
@@ -2070,10 +2080,10 @@ mod tests {
             result_json: Some(&ev), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
         // 一覧に、読んでいない足すものが無い取得: 何も出さない
         add(1, fid);
-        assert!(!render_report_md(&db, sid).unwrap().contains("評価 1 は README が中心"));
+        assert!(!render_report_md(&db, sid).unwrap().contains("一読は README が中心"));
         let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         assert_eq!(v["evaluation"]["unread_config_files"].as_array().unwrap().len(), 0);
-        // 一覧に、読んでいない足すものがある取得で評価 1: 名前と件数が出る
+        // 一覧に、読んでいない足すものがある取得で一読: 名前と件数が出る
         let mut r = super::super::github::FetchResult {
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, topics: vec![], tree_truncated: false, truncated: false,
@@ -2083,14 +2093,14 @@ mod tests {
         let f2 = db.save_fetch(item, &r).unwrap();
         add(1, f2);
         let md = render_report_md(&db, sid).unwrap();
-        assert!(md.contains("評価 1 は README が中心") && md.contains("2 件") && md.contains("skills/a/SKILL.md") && !md.contains("src/x.py"), "{md}");
+        assert!(md.contains("一読は README が中心") && md.contains("2 件") && md.contains("skills/a/SKILL.md") && !md.contains("src/x.py"), "{md}");
         let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         assert_eq!(v["evaluation"]["unread_config_files"], serde_json::json!([".mcp.json", "skills/a/SKILL.md"]));
-        // 評価 2 の結果: 出さない（読んだので）
+        // 精査の結果: 出さない（読んだので）
         r.files.push(super::super::github::FetchedFile { path: ".mcp.json".into(), bytes: 2, content: "{}".into() });
         let f3 = db.save_fetch_with(item, &r, true).unwrap();
         add(2, f3);
-        assert!(!render_report_md(&db, sid).unwrap().contains("評価 1 は README が中心"));
+        assert!(!render_report_md(&db, sid).unwrap().contains("一読は README が中心"));
         let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         assert_eq!((v["evaluation"]["depth"].clone(), v["evaluation"]["unread_config_files"].as_array().unwrap().len()), (serde_json::json!(2), 0));
     }
@@ -2104,43 +2114,43 @@ mod tests {
         }).to_string();
         db.add_evaluation(&NewEvaluation { depth, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: if depth >= 2 { 4 } else { 3 },
             result_json: if ok { Some(&json) } else { None }, injection_level: Some("none"), duration_ms: None, cost_usd: None, ok,
-            error: if ok { None } else { Some("評価 2 の失敗") } }).unwrap();
+            error: if ok { None } else { Some("精査の失敗") } }).unwrap();
     }
 
-    /// 評価 1 が成功し、評価 2 が失敗した品目: 失敗は直近として見え、成功した評価 1 は、画面・`report`・計画・一覧から隠れない。
-    /// そのあとに評価 1 を取り直して成功したら、古い評価 2 の失敗は、新しい成功を隠さない
+    /// 一読が成功し、精査が失敗した品目: 失敗は直近として見え、成功した一読は、画面・`report`・計画・一覧から隠れない。
+    /// そのあとに一読を取り直して成功したら、古い精査の失敗は、新しい成功を隠さない
     #[test]
     fn a_failed_depth_2_keeps_the_good_depth_1_visible_and_never_hides_a_newer_success() {
         let (db, sid, item, fid) = seeded_without_evaluation();
-        seed_depth_eval(&db, item, fid, 1, "評価 1 の概要", true); // 版 1
-        seed_depth_eval(&db, item, fid, 2, "", false); // 版 2: 評価 2 が失敗
+        seed_depth_eval(&db, item, fid, 1, "一読の概要", true); // 版 1
+        seed_depth_eval(&db, item, fid, 2, "", false); // 版 2: 精査が失敗
         let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
-        assert_eq!(d["last_error"], "評価 2 の失敗", "失敗の理由は、直近として出る");
-        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(1), Some(1), Some("評価 1 の概要")), "成功した評価 1 は、残る");
+        assert_eq!(d["last_error"], "精査の失敗", "失敗の理由は、直近として出る");
+        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(1), Some(1), Some("一読の概要")), "成功した一読は、残る");
         let md = render_report_md(&db, sid).unwrap();
-        assert!(md.contains("失敗") && md.contains("評価 1 の概要") && md.contains("直前の成功した評価の内容"), "report は、失敗を示したうえで、成功した評価 1 の中身を残す: {md}");
+        assert!(md.contains("失敗") && md.contains("一読の概要") && md.contains("直前の成功した評価の内容"), "report は、失敗を示したうえで、成功した一読の中身を残す: {md}");
         let l: serde_json::Value = serde_json::from_str(&render_items_json(&db).unwrap()).unwrap();
         assert_eq!((l["items"][0]["evaluated"].as_bool(), l["items"][0]["version"].as_i64()), (Some(true), Some(1)));
         assert_eq!(plan_for_item(&db, item).unwrap().row.version, 1);
-        // 評価 1 を取り直して成功: 古い評価 2 の失敗は、新しい成功を隠さない
-        seed_depth_eval(&db, item, fid, 1, "取り直した評価 1 の概要", true); // 版 3
+        // 一読を取り直して成功: 古い精査の失敗は、新しい成功を隠さない
+        seed_depth_eval(&db, item, fid, 1, "取り直した一読の概要", true); // 版 3
         let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         assert!(d["last_error"].is_null(), "古い失敗を、今の失敗として出さない: {d}");
-        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(3), Some("取り直した評価 1 の概要")));
+        assert_eq!((d["evaluation"]["version"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(3), Some("取り直した一読の概要")));
         let md = render_report_md(&db, sid).unwrap();
-        assert!(md.contains("取り直した評価 1 の概要") && !md.contains("直前の成功した評価の内容"), "{md}");
+        assert!(md.contains("取り直した一読の概要") && !md.contains("直前の成功した評価の内容"), "{md}");
         assert_eq!(plan_for_item(&db, item).unwrap().row.version, 3);
     }
 
-    /// 計画・計画の JSON・一覧の JSON・品目の JSON・`report` は、評価 2 の成功を、あとの評価 1 の成功より優先して読む
-    /// （最新の評価の取得に戻ると、評価 2 を実行した品目の計画に、評価 1 の内容が出続ける）
+    /// 計画・計画の JSON・一覧の JSON・品目の JSON・`report` は、精査の成功を、あとの一読の成功より優先して読む
+    /// （最新の評価の取得に戻ると、精査を実行した品目の計画に、一読の内容が出続ける）
     #[test]
     fn plan_list_item_and_report_prefer_a_successful_depth_2_over_a_newer_depth_1() {
         let (db, sid, item, fid) = seeded_without_evaluation();
         seed_depth_eval(&db, item, fid, 1, "概要 1", true); // 版 1
         seed_depth_eval(&db, item, fid, 2, "概要 2", true); // 版 2
-        seed_depth_eval(&db, item, fid, 1, "概要 3", true); // 版 3（あとの評価 1）
-        assert_eq!(db.latest_evaluation(item).unwrap().unwrap().version, 3, "最新は、評価 1（版 3）");
+        seed_depth_eval(&db, item, fid, 1, "概要 3", true); // 版 3（あとの一読）
+        assert_eq!(db.latest_evaluation(item).unwrap().unwrap().version, 3, "最新は、一読（版 3）");
         let plan = plan_for_item(&db, item).unwrap();
         assert_eq!((plan.row.version, plan.row.depth, plan.ev.summary.as_str()), (2, 2, "概要 2"), "plan_for_item");
         let p: serde_json::Value = serde_json::from_str(&render_plan_json(&db, sid).unwrap()).unwrap();
@@ -2157,7 +2167,7 @@ mod tests {
         assert_eq!(d["history"].as_array().unwrap().len(), 3);
     }
 
-    /// 評価 2 の取得に失敗しても、すでに取得か評価がある品目の状態を下げない（成功のときと同じ）。まだ 1 度も取得できていない品目だけ、取得失敗にする。評価 1 の失敗は、今までどおり
+    /// 精査の取得に失敗しても、すでに取得か評価がある品目の状態を下げない（成功のときと同じ）。まだ 1 度も取得できていない品目だけ、取得失敗にする。一読の失敗は、今までどおり
     #[test]
     fn a_failed_depth_2_fetch_does_not_downgrade_an_item_that_already_has_a_fetch() {
         let (db, sid, item) = setup();
@@ -2171,13 +2181,13 @@ mod tests {
         db.set_item_status(item, "fetched").unwrap();
         assert!(cmd_fetch_at(&db, &broken, Some(sid), false, None, None, 2).is_err());
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "fetched");
-        // まだ 1 度も取得できていない品目は、評価 2 の取得の失敗で、取得失敗になる
+        // まだ 1 度も取得できていない品目は、精査の取得の失敗で、取得失敗になる
         let db2 = TryDb::open_in_memory().unwrap();
         cmd_add(&db2, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let sid2 = db2.latest_session_id().unwrap().unwrap();
         assert!(cmd_fetch_at(&db2, &broken, Some(sid2), false, None, None, 2).is_err());
         assert_eq!(db2.list_items(sid2).unwrap()[0].status, "fetch_failed");
-        // 評価 1 の取得の失敗は、今までどおり、取得失敗にする
+        // 一読の取得の失敗は、今までどおり、取得失敗にする
         let db3 = TryDb::open_in_memory().unwrap();
         cmd_add(&db3, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let sid3 = db3.latest_session_id().unwrap().unwrap();
@@ -2185,18 +2195,18 @@ mod tests {
         assert_eq!(db3.list_items(sid3).unwrap()[0].status, "fetch_failed");
     }
 
-    /// `eval --depth 2` が成功したとき: 結果が、深さ 2・スキーマ版 4 で、評価 2 の取得に結びついて保存される。足すものの引用は、確認できる。
-    /// 主の評価（画面・計画）は、評価 2 になる。評価 1 の結果は、そのまま残る
+    /// `eval --depth 2` が成功したとき: 結果が、深さ 2・スキーマ版 4 で、精査の取得に結びついて保存される。足すものの引用は、確認できる。
+    /// 主の評価（画面・計画）は、精査になる。一読の結果は、そのまま残る
     #[tokio::test]
     async fn eval_depth_2_success_saves_depth_2_schema_version_4_and_becomes_the_main_evaluation() {
         use std::os::unix::fs::PermissionsExt;
         let (db, sid, item) = setup();
-        seed_depth_eval(&db, item, db.latest_fetch(item).unwrap().unwrap().id, 1, "評価 1 の概要", true); // 先に、評価 1 が成功している
+        seed_depth_eval(&db, item, db.latest_fetch(item).unwrap().unwrap().id, 1, "一読の概要", true); // 先に、一読が成功している
         cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
         let d2_fetch = db.latest_fetch_at_depth(item, 2).unwrap().unwrap().id;
         let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake-eval2").unwrap();
         let structured = serde_json::json!({
-            "summary": "評価 2 の概要", "kind": "plugin", "features": [], "start_needs": [], "platforms": [],
+            "summary": "精査の概要", "kind": "plugin", "features": [], "start_needs": [], "platforms": [],
             "install": [], "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": [],
             "components": [{"kind": "skill", "name": "a", "source": "skills/a/SKILL.md", "quote": "name: a"}]
         });
@@ -2212,20 +2222,20 @@ mod tests {
         let row = db.latest_evaluation(item).unwrap().unwrap();
         assert_eq!((row.ok, row.depth, row.schema_version, row.fetch_id), (true, 2, 4, d2_fetch));
         let main = db.main_ok_evaluation(item).unwrap().unwrap();
-        assert_eq!((main.id, main.depth), (row.id, 2), "主は、評価 2");
+        assert_eq!((main.id, main.depth), (row.id, 2), "主は、精査");
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated");
-        // 画面（品目の JSON）・計画・report が、評価 2 の結果を使う。足すものの引用は、確認できている
+        // 画面（品目の JSON）・計画・report が、精査の結果を使う。足すものの引用は、確認できている
         let d: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
-        assert_eq!((d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(2), Some("評価 2 の概要")));
+        assert_eq!((d["evaluation"]["depth"].as_i64(), d["evaluation"]["summary"].as_str()), (Some(2), Some("精査の概要")));
         assert_eq!(d["evaluation"]["components"].as_array().unwrap().len(), 1);
         assert_eq!(plan_for_item(&db, item).unwrap().row.depth, 2);
         let md = render_report_md(&db, sid).unwrap();
-        assert!(md.contains("評価 2 の概要") && md.contains("足すもの") && !md.contains("根拠（引用）を確認できなかった"), "{md}");
-        // 評価 1 の結果は、履歴に残る
+        assert!(md.contains("精査の概要") && md.contains("含まれるコンポーネント") && !md.contains("根拠（引用）を確認できなかった"), "{md}");
+        // 一読の結果は、履歴に残る
         assert_eq!(d["history"].as_array().unwrap().len(), 2);
     }
 
-    /// 一覧の評価の行に、評価 2 だと分かる印が出る（評価 1 は、今までの表示のまま）
+    /// 一覧の評価の行に、精査だと分かる印が出る（一読は、今までの表示のまま）
     #[test]
     fn describe_eval_marks_depth_2_only() {
         let (db, _sid, item, fid) = seeded_without_evaluation();
@@ -2234,7 +2244,7 @@ mod tests {
         add(1);
         add(2);
         let rows = db.list_evaluations(item).unwrap();
-        assert!(!describe_eval(&rows[1]).contains("評価 2") && describe_eval(&rows[0]).contains("評価 2"), "{} / {}", describe_eval(&rows[0]), describe_eval(&rows[1]));
+        assert!(!describe_eval(&rows[1]).contains("精査") && describe_eval(&rows[0]).contains("精査"), "{} / {}", describe_eval(&rows[0]), describe_eval(&rows[1]));
     }
 
     #[test]
@@ -2307,16 +2317,16 @@ mod tests {
         }
     }
 
-    /// 評価の対象は、評価の深さに合う取得から作る。評価 2 の取得が無い品目は、「取得が無い」ものとして返す。対象には、深さを持たせる
+    /// 評価の対象は、評価の深さに合う取得から作る。精査の取得が無い品目は、「取得が無い」ものとして返す。対象には、深さを持たせる
     #[test]
     fn plan_eval_uses_the_fetch_that_matches_the_depth() {
         let (db, sid, _) = setup();
         let (d1, nf1) = plan_eval(&db, sid, 1).unwrap();
         assert_eq!((d1.len(), nf1.len(), d1[0].depth), (1, 0, 1));
         let (d2, nf2) = plan_eval(&db, sid, 2).unwrap();
-        assert!(d2.is_empty(), "評価 2 の取得が無い");
+        assert!(d2.is_empty(), "精査の取得が無い");
         assert_eq!(nf2.len(), 1);
-        // 評価 2 の取得を足すと、評価 2 はそれを使い、評価 1 は、前の取得のまま
+        // 精査の取得を足すと、精査はそれを使い、一読は、前の取得のまま
         let item = d1[0].item.id;
         let first = db.latest_fetch(item).unwrap().unwrap();
         let files = db.fetch_files(first.id).unwrap();
@@ -2659,7 +2669,7 @@ mod tests {
         assert!(md.contains("evil.invalid"), "文章そのものは、読める形で残る");
     }
 
-    /// 評価 2 の足すもの: `report` に一覧が出る（外の文字列は、画像・リンク・HTML にならない）。引用を確認できないものは、根拠の確認の欄に出る。窓用の JSON には、深さと一覧が入る
+    /// 精査の足すもの: `report` に一覧が出る（外の文字列は、画像・リンク・HTML にならない）。引用を確認できないものは、根拠の確認の欄に出る。窓用の JSON には、深さと一覧が入る
     #[test]
     fn components_are_shown_in_the_report_and_the_item_json_and_unverified_ones_are_flagged() {
         let (db, sid, item, fid) = seeded_without_evaluation();
@@ -2677,7 +2687,7 @@ mod tests {
         db.add_evaluation(&NewEvaluation { depth: 2, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 4,
             result_json: Some(&ev), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
         let md = render_report_md(&db, sid).unwrap();
-        assert!(md.contains("足すもの") && md.contains("ghost"), "{md}");
+        assert!(md.contains("含まれるコンポーネント") && md.contains("ghost"), "{md}");
         let live = md.replace("\\!", "").replace("\\[", "").replace("\\]", "");
         for bad in ["![", "](", "<img", "https://evil"] {
             assert!(!live.contains(bad), "{bad}: {md}");
@@ -2746,8 +2756,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(md.contains("# Trial report") && md.contains("Evaluation: not yet"), "{md}");
         assert!(body.starts_with("#!/bin/zsh\n# MrTrial: run in isolation"), "{body}");
-        assert!(body.contains("export MRTRIAL_LANG=en\n'/opt/mrtrial' run 1 --pick 0\n"), "{body}");
-        assert!(!body.contains('\\'), "{body}");
+        assert!(body.contains("export MRTRIAL_LANG=en\nprintf '\\033[H\\033[2J\\033[3J'\n'/opt/mrtrial' run 1 --pick 0\n"), "{body}");
+        assert!(!body.replace("\\033", "").contains('\\'), "{body}");
     }
 
     #[test]
@@ -3447,6 +3457,50 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// 窓の目視用の、精査の架空のデモ DB を作る（通常のテストでは走らない。LLM も GitHub も使わない）。
+    /// 品目 1 = 一読だけ（読んでいない設定・説明のファイルあり）、品目 2 = 精査まで済み（足すものあり）
+    /// `MRTRIAL_DEMO_DB=<書き出す DB のパス> cargo test -p mrtrial build_depth_demo_db_for_the_window -- --ignored`
+    #[test]
+    #[ignore]
+    fn build_depth_demo_db_for_the_window() {
+        use super::super::github::{FetchResult, FetchedFile};
+        let out = std::env::var("MRTRIAL_DEMO_DB").expect("MRTRIAL_DEMO_DB");
+        let _ = std::fs::remove_file(&out);
+        let db = TryDb::open(std::path::Path::new(&out)).unwrap();
+        cmd_add(&db, &["https://github.com/demo/plugin-one".to_string(), "https://github.com/demo/plugin-two".to_string()], "", None).unwrap();
+        let sid = db.latest_session_id().unwrap().unwrap();
+        let items = db.list_items(sid).unwrap();
+        let readme = "# demo plugin\n\nA demo plugin. Install: npx demo-plugin\n";
+        let fetch = |item: i64, listing: &[&str], files: Vec<FetchedFile>, depth2: bool| {
+            let fr = FetchResult { topics: vec![], owner: "demo".into(), repo: "p".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
+                description: Some("架空のデモ".into()), license: None, tree_truncated: false, truncated: false, listing_total: listing.len(),
+                listing: listing.iter().map(|s| s.to_string()).collect(), files, skipped: vec![] };
+            db.save_fetch_with(item, &fr, depth2).unwrap()
+        };
+        let f = |p: &str, c: &str| FetchedFile { path: p.into(), bytes: c.len() as u64, content: c.into() };
+        // 品目 1: 一読だけ。一覧には設定・説明のファイルがあるが、読んでいない
+        let id1 = items[0].id;
+        let fid1 = fetch(id1, &["README.md", ".mcp.json", "skills/review/SKILL.md", "commands/ship.md"], vec![f("README.md", readme)], false);
+        seed_depth_eval(&db, id1, fid1, 1, "コードの変更を、決まった観点でレビューするコマンドを足す、架空のデモのプラグインです。npx で始められます。", true);
+        // 品目 2: 精査まで済み
+        let id2 = items[1].id;
+        let fid_a = fetch(id2, &["README.md", ".mcp.json", "skills/review/SKILL.md"], vec![f("README.md", readme)], false);
+        seed_depth_eval(&db, id2, fid_a, 1, "コードのレビューを手伝う、架空のデモのプラグインです。", true);
+        let fid_b = fetch(id2, &["README.md", ".mcp.json", "skills/review/SKILL.md"],
+            vec![f("README.md", readme), f(".mcp.json", "{\"mcpServers\":{\"demo\":{\"command\":\"npx\"}}}"), f("skills/review/SKILL.md", "---\nname: review\n---\nReview code.")], true);
+        let json = serde_json::json!({
+            "summary": "コードのレビューを手伝う、架空のデモのプラグインです。レビュー用のスキルと、MCP サーバーを 1 つ足します。", "kind": "plugin",
+            "features": [], "start_needs": [], "platforms": [],
+            "install": [{"method": "npx", "command": "npx demo-plugin", "source": "README.md", "quote": "npx demo-plugin"}],
+            "requires": {}, "risks": [], "injection": {"level": "none", "findings": []}, "unknowns": ["commands/ は一覧に無く、読んでいません"],
+            "components": [
+                {"kind": "skill", "name": "review", "source": "skills/review/SKILL.md", "quote": "name: review"},
+                {"kind": "mcp_server", "name": "demo", "source": ".mcp.json", "quote": "\"command\":\"npx\""}]
+        }).to_string();
+        db.add_evaluation(&NewEvaluation { depth: 2, item_id: id2, fetch_id: fid_b, model: "demo", prompt_hash: "h", schema_version: 4,
+            result_json: Some(&json), injection_level: Some("none"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+    }
+
     /// 窓が読む JSON: 開けられる道具の表（core の表そのもの）と、実行ごとの通信の記録・案内。押さなかった実行は null
     #[test]
     fn the_item_json_carries_the_tool_table_and_each_runs_traffic_record() {
@@ -4104,5 +4158,18 @@ mod tests {
         assert!(render_egress(&db, r2.run_id.unwrap()).unwrap().contains("押したボタン: pip"));
         // 押さない実行とは、承認の目印が違う
         assert_ne!(db.get_run(r2.run_id.unwrap()).unwrap().unwrap().approval_hash, db.get_run(r.run_id.unwrap()).unwrap().unwrap().approval_hash);
+    }
+
+    /// `d` は全文を出して聞き直すだけ。実行するのは y / yes だけ
+    #[test]
+    fn details_key_shows_the_rest_and_never_approves_by_itself() {
+        let msg = format!("要点{}全文", crate::trial::run::DETAILS_MARK);
+        for (input, want) in [("y\n", true), ("d\ny\n", true), ("d\n\n", false), ("d\n", false), ("\n", false), ("", false)] {
+            let mut out = Vec::new();
+            assert_eq!(ask_with_details(&msg, &mut input.as_bytes(), &mut out).unwrap(), want, "{input:?}");
+            let shown = String::from_utf8(out).unwrap();
+            assert!(shown.starts_with("要点"), "{shown}");
+            assert_eq!(shown.contains("全文"), input.starts_with('d'), "{input:?}");
+        }
     }
 }

@@ -307,7 +307,72 @@ pub fn prepare(item_id: i64, evaluation_id: Option<i64>, entries: &[PlanEntry], 
     })
 }
 
-/// 承認の画面の文面。**実行する文字列の全文**と、渡すもの・渡さないもの、ネットワークの現実を、必ず出す。
+/// 承認の画面で、要点と全文を分ける目印。端末は、要点だけを出し、`d` で全文を出す
+pub const DETAILS_MARK: char = '\u{1e}';
+
+/// 承認で渡す文面: 要点 ＋ 目印 ＋ 全文
+pub fn approval_message(p: &Prepared, backend: &str, image_present: bool, limits: &Limits) -> String {
+    format!("{}{}{}", approval_summary(p, image_present), DETAILS_MARK, approval_text(p, backend, image_present, limits))
+}
+
+/// 承認の要点: 判断に要るものだけ（コマンド・通信先・渡すもの・警告・イメージの取得）
+pub fn approval_summary(p: &Prepared, image_present: bool) -> String {
+    let mut s = crate::tf!("実行しますか（品目 {}・使い捨てのコンテナ）\n\n", "Run this? (item {}, throwaway container)\n\n", p.item_id);
+    let hosts = p.egress.iter().flat_map(|t| t.hosts().iter().copied()).collect::<Vec<_>>().join(", ");
+    let none = crate::tr!("なし", "none");
+    let checks = p.sample.as_ref().map(|x| x.checks.clone()).unwrap_or(0..0);
+    let mut n = 0;
+    for (i, d) in p.displays.iter().enumerate() {
+        if checks.contains(&i) {
+            continue;
+        }
+        n += 1;
+        s.push_str(&format!("  {}  {}\n", n, d));
+        for c in &p.cautions[i] {
+            s.push_str(&format!("     ⚠ {}\n", c));
+        }
+        // 見本は、段ごとに通信先が違う（インストールの段だけ開ける）
+        if p.sample.is_some() {
+            let net = if i < checks.start {
+                if hosts.is_empty() { none.to_string() } else { hosts.clone() }
+            } else if p.keeps_pypi_in_run_phase() {
+                egress::Tool::Uvx.hosts().join(", ")
+            } else {
+                none.to_string()
+            };
+            s.push_str(&crate::tf!("     通信: {}\n", "     Network: {}\n", net));
+        }
+    }
+    if !checks.is_empty() {
+        s.push_str(&crate::tf!("  （ほかに MrTrial の確認を {} 個実行します。d で表示）\n", "  (plus {} checks added by MrTrial; press d to see them)\n", checks.len()));
+    }
+    s.push('\n');
+    if p.sample.is_none() {
+        s.push_str(&crate::tf!("  通信: {}\n", "  Network: {}\n", if hosts.is_empty() { none.to_string() } else { hosts }));
+    }
+    if let Some(x) = &p.sample {
+        s.push_str(&crate::tf!("  渡すもの: 見本の {} だけ\n", "  Passed in: only the sample {}\n", x.kind.file_name()));
+    }
+    if let Some(sv) = p.serve {
+        s.push_str(&crate::tf!("  最後のコマンドは、サーバーとして起動します（この Mac の 127.0.0.1:{} だけに公開）\n", "  The last command starts as a server (published only on 127.0.0.1:{} of this Mac)\n", sv.host_port));
+    }
+    if !p.serve_extra.is_empty() {
+        s.push_str(&crate::tf!("  ⚠ あなたが足した引数: {}（README のコマンドとは違います）\n", "  ⚠ Arguments you added: {} (differs from the README's command)\n", shell_display(&p.serve_extra)));
+    }
+    if p.image == DOCKER_IMAGE {
+        s.push_str(crate::tr!("  ⚠ コンテナの中で Docker を動かします（VM の中の権限は広げます）\n", "  ⚠ Docker runs inside the container (privileges inside that VM are widened)\n"));
+    }
+    for w in &p.warnings {
+        s.push_str(&format!("  ⚠ {}\n", w));
+    }
+    if !image_present {
+        s.push_str(&crate::tf!("  ⚠ イメージ {} を取得します（大きさは未計測）\n", "  ⚠ Image {} will be downloaded (size not measured)\n", p.image));
+    }
+    s.push_str(crate::tr!("\n[y] 実行  [d] 詳しく  [N] やめる: ", "\n[y] run  [d] details  [N] cancel: "));
+    s
+}
+
+/// 承認の画面の全文（`d` で出す）。**実行する文字列の全文**と、渡すもの・渡さないもの、ネットワークの現実を、必ず出す。
 pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &Limits) -> String {
     let mut s = String::new();
     s.push_str(&crate::tf!("【実行の承認】品目 {} ／ 実行する環境: {}\n", "[Approve run] item {} / environment: {}\n", p.item_id, backend));
@@ -366,7 +431,7 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
     if p.egress.is_empty() {
         s.push_str(crate::tr!("  ネットワーク: **外向きは、指定したもの以外はすべて閉じられます**（今回は指定なし。実行ごとの、外へ出られないネットワークに置きます）。インストールなど、外へ出る操作は失敗します。ただし、この Mac が全部の口で待ち受けているサービス（AirPlay など）には、コンテナから届くことがあります\n", "  Network: **all outbound traffic is closed except what you select** (nothing selected this time; the container is put on its own isolated network). Anything that needs the network, such as an install, fails. However, services this Mac listens for on all interfaces (such as AirPlay) can still be reached from the container\n"));
     } else {
-        s.push_str(crate::tr!("  ネットワーク: **外向きは、押したボタンの宛先だけ開けます**（この実行の間だけ）\n    開けるホスト（名前の完全一致・443 番だけ）:\n", "  Network: **outbound traffic is opened only for the hosts of the buttons you pressed** (for this run only)\n    Hosts to open (exact names, port 443 only):\n"));
+        s.push_str(crate::tr!("  ネットワーク: **外向きは、指定した宛先だけ開けます**（この実行の間だけ）\n    開けるホスト（名前の完全一致・443 番だけ）:\n", "  Network: **outbound traffic is opened only for the selected destinations** (for this run only)\n    Hosts to open (exact names, port 443 only):\n"));
         for t in &p.egress {
             s.push_str(&format!("      {} … {}\n", t.as_str(), t.hosts().join(" / ")));
         }
@@ -391,10 +456,10 @@ pub fn approval_text(p: &Prepared, backend: &str, image_present: bool, limits: &
     s.push_str(&crate::tf!("  承認の目印: {}\n", "  Approval mark: {}\n", p.hash));
     s.push_str(crate::tr!("  終わったら: 自分が作ったコンテナと、そのネットワークを消して、残っていないことを確かめます（イメージは残します）\n", "  Afterwards: the container and its network made here are deleted and checked to be gone (the image stays)\n"));
     // サーバーは戻ってこないので、黙って上限まで待つことになる。読み落とさないよう、問いの直前に出す
-    if p.serve.is_none() {
+    if p.serve.is_none() && p.sample.is_none() {
         s.push_str(crate::tr!(
-            "  ※ サーバーを起動するコマンドは、戻ってきません。そのときは Ctrl-C で中断して、窓の「コンテナでサーバー起動…」を使ってください\n",
-            "  * A command that starts a server does not return. If so, press Ctrl-C and use \"Start server in container…\" in the window\n"
+            "  ※ サーバーを起動するコマンドは、戻ってきません。そのときは Ctrl-C で中断して、窓の「サーバーとして動かす…」を使ってください\n",
+            "  * A command that starts a server does not return. If so, press Ctrl-C and use \"Run as a server…\" in the window\n"
         ));
     }
     s.push_str(crate::tr!("実行しますか [y/N]: ", "Run it? [y/N]: "));
@@ -560,7 +625,7 @@ pub fn execute_with(
         bail!("{}", crate::tr!("サーバー型の実行には、ホスト側の働き（応答の確認・待ち）が要ります", "Running a server needs the host side (reply check and waiting)"));
     }
     let present = iso.image_present(&p.image)?;
-    if !confirm(&approval_text(p, iso.name(), present, limits))? {
+    if !confirm(&approval_message(p, iso.name(), present, limits))? {
         return Ok(RunReport { run_id: None, status: "declined".into(), cleanup: "-".into(), container: String::new(), executed: 0, error: None, failed_output: None, url: None, stop_reason: None });
     }
     // 承認した内容と、これから実行する内容が、同じか（画面に出したあとで、書き換わっていないか）
@@ -1004,7 +1069,7 @@ mod tests {
         // 押した（見本の実行ではない）
         let direct = prepare(7, None, &entries(), &[0]).unwrap().with_egress(&[Tool::Npm, Tool::Pip]);
         let ja = t(&direct);
-        for want in ["外向きは、押したボタンの宛先だけ開けます", "名前の完全一致・443 番だけ", "pip … pypi.org / files.pythonhosted.org", "npm … registry.npmjs.org",
+        for want in ["外向きは、指定した宛先だけ開けます", "名前の完全一致・443 番だけ", "pip … pypi.org / files.pythonhosted.org", "npm … registry.npmjs.org",
             "中継の宛先", "秘密ではありません", "中身が何でも届きます", "ホスト名だけで、中身は見ません", "AirPlay"] {
             assert!(ja.contains(want), "{want}\n{ja}");
         }
@@ -1015,7 +1080,7 @@ mod tests {
         crate::lang::test_english(true);
         let en = t(&direct);
         crate::lang::test_english(false);
-        for want in ["opened only for the hosts of the buttons you pressed", "exact names, port 443 only", "pip … pypi.org / files.pythonhosted.org", "proxy address", "not a secret", "Anything can be sent", "sees only host names"] {
+        for want in ["opened only for the selected destinations", "exact names, port 443 only", "pip … pypi.org / files.pythonhosted.org", "proxy address", "not a secret", "Anything can be sent", "sees only host names"] {
             assert!(en.contains(want), "{want}\n{en}");
         }
         assert!(!en.contains("外向き"), "{en}");
@@ -1882,5 +1947,18 @@ mod tests {
         p.warnings.push("評価で injection の疑い（high）".into());
         assert!(approval_text(&p, "fake", true, &Limits::default()).contains("⚠ 評価で injection の疑い（high）"));
         assert_eq!(approval_hash(&p.image, &p.commands), h);
+    }
+
+    /// 要点には、判断に要るものが出て、MrTrial の確認のコマンドは出ない。全文は、目印のうしろにある
+    #[test]
+    fn approval_summary_shows_commands_hosts_and_warnings_only() {
+        let mut p = prepare(7, None, &entries(), &[0]).unwrap().with_egress(&[egress::Tool::Pip]);
+        p.warnings.push("注意の見本".into());
+        let m = approval_message(&p, "fake", false, &Limits::default());
+        let (summary, details) = m.split_once(DETAILS_MARK).unwrap();
+        for want in [p.displays[0].as_str(), "pypi.org", "注意の見本", &p.image, "[d]"] {
+            assert!(summary.contains(want), "{want}: {summary}");
+        }
+        assert!(!summary.contains(&p.hash) && details.contains(&p.hash), "{m}");
     }
 }

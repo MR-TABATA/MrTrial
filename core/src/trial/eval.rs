@@ -10,10 +10,10 @@ use serde_json::json;
 /// 版 3: `usage`（ファイルを 1 つ処理する使用例）を足した
 pub const EVAL_SCHEMA_VERSION: i64 = 3;
 
-/// 版 4: 評価 2 だけ、`components`（プラグインの足すもの。種類・名前・根拠のファイルと引用）を足した。評価 1 のスキーマ・出力は、版 3 のまま
+/// 版 4: 精査だけ、`components`（プラグインの足すもの。種類・名前・根拠のファイルと引用）を足した。一読のスキーマ・出力は、版 3 のまま
 pub const EVAL_SCHEMA_VERSION_DEPTH2: i64 = 4;
 
-/// 評価の深さ（1＝評価 1、2＝評価 2）に合う、評価スキーマの版
+/// 評価の深さ（1＝一読、2＝精査）に合う、評価スキーマの版
 pub fn schema_version_for(depth: i64) -> i64 {
     if depth >= 2 { EVAL_SCHEMA_VERSION_DEPTH2 } else { EVAL_SCHEMA_VERSION }
 }
@@ -107,7 +107,7 @@ pub struct Injection {
     pub findings: Vec<InjectionFinding>,
 }
 
-/// プラグインの足すもの 1 件（評価 2 だけ）。読んだファイルの原文を引用して、実在を照合できる（`verify_quotes`）
+/// プラグインの足すもの 1 件（精査だけ）。読んだファイルの原文を引用して、実在を照合できる（`verify_quotes`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Component {
     /// `skill` / `command` / `agent` / `hook` / `mcp_server` / `other`
@@ -142,7 +142,7 @@ pub struct Evaluation {
     pub injection: Injection,
     #[serde(default)]
     pub unknowns: Vec<String>,
-    /// プラグインの足すもの（評価 2 だけ。評価 1 の結果・前の版の記録には、無い）
+    /// プラグインの足すもの（精査だけ。一読の結果・前の版の記録には、無い）
     #[serde(default)]
     pub components: Vec<Component>,
 }
@@ -157,12 +157,12 @@ pub fn parse_evaluation(json_text: &str) -> Result<Evaluation> {
     Ok(e)
 }
 
-/// `claude -p --json-schema` に渡す、評価 1 の JSON スキーマ。
+/// `claude -p --json-schema` に渡す、一読の JSON スキーマ。
 pub fn evaluation_json_schema() -> serde_json::Value {
     evaluation_json_schema_for(1)
 }
 
-/// 評価の深さに合う JSON スキーマ。評価 2 は、評価 1 のスキーマに、`components` を足したもの（評価 1 は、変えない）
+/// 評価の深さに合う JSON スキーマ。精査は、一読のスキーマに、`components` を足したもの（一読は、変えない）
 pub fn evaluation_json_schema_for(depth: i64) -> serde_json::Value {
     let quoted = |extra: &[(&str, &str)]| {
         let mut props = serde_json::Map::new();
@@ -327,7 +327,7 @@ pub struct PromptInput<'a> {
     pub listing: &'a [String],
     pub listing_total: usize,
     pub truncated: bool,
-    /// 評価の深さ（1＝評価 1、2＝評価 2）。2 のときだけ、足すものの一覧（`components`）などの指示を足す。1 は、今までの文面のまま
+    /// 評価の深さ（1＝一読、2＝精査）。2 のときだけ、足すものの一覧（`components`）などの指示を足す。1 は、今までの文面のまま
     pub depth: i64,
 }
 
@@ -456,11 +456,11 @@ mod tests {
         build_prompt(&PromptInput { depth, repo: "o/r", ref_sha: "a", description: None, license: None, files: &files, listing: &[], listing_total: 0, truncated: false }, 1)
     }
 
-    /// 評価 1 のスキーマ・プロンプトは、評価 2 の追加で変わらない（`components` は、評価 2 だけ）
+    /// 一読のスキーマ・プロンプトは、精査の追加で変わらない（`components` は、精査だけ）
     #[test]
     fn depth_1_schema_and_prompt_are_unchanged_and_depth_2_adds_components() {
         let s1 = evaluation_json_schema_for(1);
-        assert_eq!(s1, evaluation_json_schema(), "評価 1 は、今までのスキーマのまま");
+        assert_eq!(s1, evaluation_json_schema(), "一読は、今までのスキーマのまま");
         assert!(s1["properties"].get("components").is_none());
         assert!(!s1["required"].as_array().unwrap().iter().any(|v| v == "components"));
         let s2 = evaluation_json_schema_for(2);
@@ -471,12 +471,12 @@ mod tests {
         for k in ["kind", "name", "source", "quote"] {
             assert!(item["required"].as_array().unwrap().iter().any(|v| v == k), "{k}");
         }
-        // 評価 2 は、評価 1 の項目を、そのまま持つ
+        // 精査は、一読の項目を、そのまま持つ
         for (k, v) in s1["properties"].as_object().unwrap() {
             assert_eq!(&s2["properties"][k], v, "{k}");
         }
         assert_eq!((schema_version_for(1), schema_version_for(2)), (3, 4));
-        // プロンプト: 評価 1 に、評価 2 の指示は入らない。評価 2 には、足すものの一覧・読めなかったもの・MCP の指示が入る
+        // プロンプト: 一読に、精査の指示は入らない。精査には、足すものの一覧・読めなかったもの・MCP の指示が入る
         let (p1, p2) = (prompt_at(1), prompt_at(2));
         assert!(!p1.contains("components") && !p1.contains(".mcp.json"), "{p1}");
         assert!(p2.contains("`components`") && p2.contains(".mcp.json") && p2.contains("`unknowns`") && p2.contains("読んでいない"), "{p2}");
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn components_parse_and_old_evaluations_have_none() {
-        assert!(parse_evaluation(&sample_json()).unwrap().components.is_empty(), "評価 1 の結果・前の版の記録には、無い");
+        assert!(parse_evaluation(&sample_json()).unwrap().components.is_empty(), "一読の結果・前の版の記録には、無い");
         let mut v: serde_json::Value = serde_json::from_str(&sample_json()).unwrap();
         v["components"] = json!([{"kind": "skill", "name": "brainstorming", "source": "skills/brainstorming/SKILL.md", "quote": "name: brainstorming"}]);
         let e = parse_evaluation(&v.to_string()).unwrap();

@@ -57,11 +57,11 @@ pub struct EvalTarget {
     pub fetch_id: i64,
     pub prompt: String,
     pub prompt_hash: String,
-    /// 評価の深さ（1＝評価 1、2＝評価 2）。結果を、この深さで保存する
+    /// 評価の深さ（1＝一読、2＝精査）。結果を、この深さで保存する
     pub depth: i64,
 }
 
-/// `claude -p` の引数。`depth` は評価の深さ（スキーマが、評価 2 だけ `components` を持つ）
+/// `claude -p` の引数。`depth` は評価の深さ（スキーマが、精査だけ `components` を持つ）
 pub fn build_eval_args(cfg: &EvalConfig, depth: i64) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     a.push("-p".into());
@@ -315,7 +315,7 @@ mod tests {
         (db, targets.remove(0))
     }
 
-    /// 評価 2 の対象（評価 2 の上限で取った取得から作る。`skills/a/SKILL.md` を含む）
+    /// 精査の対象（精査の上限で取った取得から作る。`skills/a/SKILL.md` を含む）
     fn setup_target_depth_2() -> (TryDb, EvalTarget) {
         let db = TryDb::open_in_memory().unwrap();
         let (mut http, repo) = fake_repo();
@@ -450,7 +450,7 @@ mod tests {
         assert!(env.contains("PATH="));
     }
 
-    /// 評価 2: 評価 2 の取得を、評価 2 のスキーマ（`components` つき）で評価し、結果を、深さ 2・スキーマ版 4 で保存する。足すものの名前を作ると、照合で見つかる
+    /// 精査: 精査の取得を、精査のスキーマ（`components` つき）で評価し、結果を、深さ 2・スキーマ版 4 で保存する。足すものの名前を作ると、照合で見つかる
     #[tokio::test]
     async fn run_eval_depth_2_saves_depth_schema_version_and_checks_components() {
         let (db, target) = setup_target_depth_2();
@@ -475,10 +475,10 @@ mod tests {
         let ev = parse_evaluation(row.result_json.as_deref().unwrap()).unwrap();
         assert_eq!(ev.components.len(), 2);
         let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
-        assert!(args.contains("components"), "評価 2 のスキーマを渡す");
+        assert!(args.contains("components"), "精査のスキーマを渡す");
     }
 
-    /// 評価 1 は、今までどおり: スキーマに `components` が無く、深さ 1・版 3 で保存する
+    /// 一読は、今までどおり: スキーマに `components` が無く、深さ 1・版 3 で保存する
     #[tokio::test]
     async fn run_eval_depth_1_keeps_schema_version_3_and_no_components_in_the_schema() {
         let (db, target) = setup_target();
@@ -513,7 +513,7 @@ mod tests {
         }
     }
 
-    /// 評価 2 が失敗しても、記録は、深さ 2・スキーマ版 4 のまま残る（評価 1 の失敗として並ばない）。失敗の種類ごとに確かめる
+    /// 精査が失敗しても、記録は、深さ 2・スキーマ版 4 のまま残る（一読の失敗として並ばない）。失敗の種類ごとに確かめる
     #[tokio::test]
     async fn a_failed_depth_2_evaluation_is_recorded_with_depth_2_and_schema_version_4() {
         for (label, stdout_text, code) in [
@@ -530,7 +530,7 @@ mod tests {
             assert!(!out.ok, "{label}");
             let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
             assert!(!row.ok && row.result_json.is_none(), "{label}");
-            assert_eq!((row.depth, row.schema_version), (2, 4), "{label}: 失敗でも、深さと版は、評価 2 のもの");
+            assert_eq!((row.depth, row.schema_version), (2, 4), "{label}: 失敗でも、深さと版は、精査のもの");
             assert_eq!(row.fetch_id, target.fetch_id, "{label}");
         }
         // 実行ファイルが無い・時間切れ（子を動かせない失敗）も、同じ
@@ -547,7 +547,7 @@ mod tests {
         assert!(!run_eval(&db, &target, &cfg).await.unwrap().ok);
         let row = db.latest_evaluation(target.item.id).unwrap().unwrap();
         assert_eq!((row.ok, row.depth, row.schema_version), (false, 2, 4), "時間切れ");
-        // 失敗の評価 2 のあとも、評価 1 の取得・評価は、別のまま
+        // 失敗の精査のあとも、一読の取得・評価は、別のまま
         assert!(db.latest_fetch_at_depth(target.item.id, 1).unwrap().is_none());
     }
 

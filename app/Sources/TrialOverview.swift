@@ -37,18 +37,21 @@ enum TrialOverview {
         r.mode == "serve" && r.ready_ms != nil && r.status != "failed"
     }
 
-    /// 一覧の行の 2 行目。評価したか、実行の記録があれば「入る／動く」。それまでは、状態の名前
+    /// 一覧の行の 2 行目。実行の記録があれば「インストール／動作」（試したほうだけ ✓ ✗）。それまでは、状態の名前
     static func listLabel(_ item: TrialListItem) -> String {
         let runs = item.runs ?? []
         guard item.status != "fetch_failed", item.evaluated || !runs.isEmpty else { return TrialStatus.label(item.status) }
-        func mark(_ c: Check) -> String {
+        // 試したものだけに、印を付ける（未試行に「？」は付けない）。何も試していなければ、状態の名前
+        func part(_ name: String, _ c: Check) -> String {
             switch c {
-            case .yes: return "✓"
-            case .failed: return "✗"
-            case .untried: return "？"
+            case .yes: return "\(name) ✓"
+            case .failed: return "\(name) ✗"
+            case .untried: return name
             }
         }
-        return tr("入る \(mark(installs(runs)))　動く \(mark(works(runs)))", "Installs \(mark(installs(runs)))  Runs \(mark(works(runs)))")
+        let (i, w) = (installs(runs), works(runs))
+        if i == .untried && w == .untried { return TrialStatus.label(item.status) }
+        return part(tr("インストール", "Install"), i) + (AppText.english ? "  " : "　") + part(tr("動作", "Run"), w)
     }
 
     /// そのコマンドが何をするか。決まった形だけ説明し、知らない形は、何も言わない
@@ -82,6 +85,21 @@ enum TrialOverview {
     }
 
     static let riskOrder = ["install_script", "hook", "credentials", "network", "other"]
+
+    /// コンポーネントの種類の呼び名と並び順（スキル → コマンド → エージェント → フック → MCP サーバー → その他）
+    private static let componentKinds: [(kind: String, ja: String, en: String)] = [
+        ("skill", "スキル", "skills"), ("command", "コマンド", "commands"), ("agent", "エージェント", "agents"),
+        ("hook", "フック", "hooks"), ("mcp_server", "MCP サーバー", "MCP servers"), ("other", "その他", "other"),
+    ]
+
+    /// 見出しに出す、種類ごとの内訳。例: 「スキル 1・MCP サーバー 1」。知らない種類は「その他」に数える
+    static func componentSummary(_ cs: [TrialDetail.Evaluation.Component]) -> String {
+        let known = Set(componentKinds.map(\.kind))
+        return componentKinds.compactMap { k in
+            let n = cs.filter { k.kind == "other" ? !known.contains($0.kind) || $0.kind == "other" : $0.kind == k.kind }.count
+            return n == 0 ? nil : "\(tr(k.ja, k.en)) \(n)"
+        }.joined(separator: tr("・", " · "))
+    }
 
     static func riskLabel(_ kind: String) -> String {
         ["install_script": tr("入れる時に動く", "Runs on install"), "hook": tr("自動で動く", "Runs by itself"), "credentials": tr("認証情報", "Credentials"), "network": tr("通信", "Network"), "other": tr("その他", "Other")][kind] ?? kind
