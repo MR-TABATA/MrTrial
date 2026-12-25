@@ -96,7 +96,7 @@ pub fn case_files(case: &Case) -> Result<Vec<FetchedFile>, String> {
 pub fn to_fetch_result(case: &Case) -> Result<FetchResult, String> {
     let files = case_files(case)?;
     let listing: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    Ok(FetchResult {
+    Ok(FetchResult { incomplete: false,
         topics: vec![],
         owner: "fixture".into(),
         repo: case.id.clone(),

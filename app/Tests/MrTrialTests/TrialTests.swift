@@ -287,7 +287,7 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.evalSheet?.depth, 1)
     }
 
-    // 精査済みの再評価: 精査用の取得をやり直して（--again）、深さ 2 の予定を出す。一読・未評価は、取得しない
+    // 精査済みの再評価: 精査用の取得で更新を確かめて（--if-changed）、深さ 2 の予定を出す。一読・未評価は、取得しない
     func testReevaluatingAScrutinyItemRefetchesItsFilesFirst() throws {
         XCTAssertEqual([true, false, nil].map { TrialRules.reevaluationDepth(isDepth2: $0) }, [2, 1, 1])
         let core = FakeCore(); reply(core)
@@ -298,9 +298,47 @@ final class TrialViewModelTests: XCTestCase {
         vm.detail = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":2,"#).utf8))
         vm.reevaluate(target)
         let fetch = try XCTUnwrap(core.calls.first(where: { $0.contains("fetch") })).joined(separator: " ")
-        XCTAssertTrue(fetch.contains("--depth 2") && fetch.contains("--again"), fetch)
+        XCTAssertTrue(fetch.contains("--depth 2") && fetch.contains("--if-changed"), fetch)
         XCTAssertEqual(vm.evalSheet?.depth, 2)
         XCTAssertEqual(core.count(containing: "--yes"), 0)
+    }
+
+    // 一読の品目と、表示中の詳細が別の品目の場合は、取得せずに一読の予定を出す
+    func testReevaluatingAGlanceItemOrAnotherItemsDetailDoesNotFetch() throws {
+        let glance = showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":1,"#)
+        let other = showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":2,"#)
+        for (json, sameItem) in [(glance, true), (other, false)] {
+            let core = FakeCore(); reply(core)
+            let vm = makeVM(core)
+            let target = try item()
+            var detail = try JSONDecoder().decode(TrialDetail.self, from: Data(json.utf8))
+            XCTAssertEqual(detail.item.item_id, target.item_id)
+            if !sameItem {
+                let changed = json.replacingOccurrences(of: #""item_id":\#(target.item_id)"#, with: #""item_id":999"#)
+                detail = try JSONDecoder().decode(TrialDetail.self, from: Data(changed.utf8))
+                XCTAssertEqual(detail.item.item_id, 999)
+            }
+            vm.detail = detail
+            vm.reevaluate(target)
+            XCTAssertEqual(core.count(containing: "fetch"), 0)
+            XCTAssertEqual(core.count(containing: "--summary-only"), 1)
+            XCTAssertEqual(vm.evalSheet?.depth, 1)
+        }
+    }
+
+    // 精査済みの再評価で取得に失敗したら、予定を出さず、エラーを出す
+    func testReevaluationStopsWhenTheFetchFails() throws {
+        let core = FakeCore(); reply(core)
+        let base = core.autoReply!
+        core.autoReply = { args in args.contains("fetch") ? (false, "boom") : base(args) }
+        let vm = makeVM(core)
+        let target = try item()
+        vm.detail = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":2,"#).utf8))
+        vm.reevaluate(target)
+        XCTAssertEqual(core.count(containing: "fetch"), 1)
+        XCTAssertNil(vm.evalSheet)
+        XCTAssertNotNil(vm.banner)
+        XCTAssertEqual(core.count(containing: "--summary-only"), 0)
     }
 
     // core の JSON の、評価の深さ・コンポーネント・読んでいないファイルを、窓が読める。古い core（フィールドなし）は、一読として読む

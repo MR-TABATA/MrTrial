@@ -60,6 +60,9 @@ pub enum TryCmd {
         /// Fetch again / 取得済みのものも、取り直す
         #[arg(long, default_value_t = false)]
         again: bool,
+        /// Fetch again only if the default branch moved (or files were missed last time) / 既定のブランチが進んだとき（または前回読めなかったファイルがあるとき）だけ取り直す
+        #[arg(long, default_value_t = false, conflicts_with = "again")]
+        if_changed: bool,
         /// Only this item / この品目（ID）だけを対象にする
         #[arg(long)]
         item: Option<i64>,
@@ -261,7 +264,7 @@ pub async fn run_with(args: TryArgs, http: &dyn HttpGet) -> Result<()> {
             }
         }
         TryCmd::Remove { item_id } => cmd_remove(&db, item_id),
-        TryCmd::Fetch { session, again, item, readme_lang, depth } => cmd_fetch_at(&db, http, session, again, item, readme_lang, depth),
+        TryCmd::Fetch { session, again, if_changed, item, readme_lang, depth } => cmd_fetch_at(&db, http, session, again, if_changed, item, readme_lang, depth),
         TryCmd::Eval { session, dry_run, summary_only, item, yes, model, max_budget_usd, claude, timeout_secs, depth } => {
             let opts = EvalOpts { session, item, dry_run, summary_only, yes, model, max_budget_usd, program: claude, timeout_secs, depth, has_api_key: api_key_in_env() };
             cmd_eval(&db, &opts, &tty_confirm).await
@@ -908,11 +911,11 @@ fn cmd_add(db: &TryDb, urls: &[String], note: &str, session: Option<i64>) -> Res
 /// 一読の取得（今までの `fetch`）。試験用の短い形
 #[cfg(test)]
 fn cmd_fetch(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>) -> Result<()> {
-    cmd_fetch_at(db, http, session, again, only, readme_lang, 1)
+    cmd_fetch_at(db, http, session, again, false, only, readme_lang, 1)
 }
 
 /// 取得する。`depth` が 2 のときは、精査の上限（`Limits::depth2()`）で取り、一読の取得とは別に残す
-fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, only: Option<i64>, readme_lang: Option<String>, depth: i64) -> Result<()> {
+fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: bool, if_changed: bool, only: Option<i64>, readme_lang: Option<String>, depth: i64) -> Result<()> {
     let sid = resolve_session(db, session)?;
     let mut items = db.list_items(sid)?;
     if let Some(id) = only {
@@ -925,7 +928,23 @@ fn cmd_fetch_at(db: &TryDb, http: &dyn HttpGet, session: Option<i64>, again: boo
     let mut failed = 0;
     let mut done = 0;
     for item in items {
-        if depth >= 2 {
+        if if_changed {
+            if let Some(f) = db.latest_fetch_at_depth(item.id, depth)?.filter(|f| !f.meta.incomplete) {
+                // 調べられないときは、古いファイルで先へ進まず、失敗にする
+                match parse_github_url(&item.url).and_then(|r| super::github::head_sha(http, &r)) {
+                    Ok(sha) if sha == f.ref_sha => {
+                        println!("{}", crate::tf!("  - [{}] {}（変わっていないので、保存済みのファイルを使う）", "  - [{}] {} (unchanged; using the saved files)", item.id, item.repo));
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("  ✗ [{}] {}: {}", item.id, item.repo, e);
+                        failed += 1;
+                        continue;
+                    }
+                }
+            }
+        } else if depth >= 2 {
             if !again && db.latest_fetch_at_depth(item.id, 2)?.is_some() {
                 println!("{}", crate::tf!("  - [{}] {}（精査の取得は済み。取り直すなら --again）", "  - [{}] {} (already fetched for Scrutiny. Use --again to fetch again)", item.id, item.repo));
                 continue;
@@ -2019,7 +2038,7 @@ mod tests {
         db.set_item_status(item, "evaluated").unwrap();
         let d1 = db.latest_fetch_at_depth(item, 1).unwrap().unwrap().id;
         let http = http_with_a_skill();
-        cmd_fetch_at(&db, &http, Some(sid), false, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http, Some(sid), false, false, None, None, 2).unwrap();
         let d2 = db.latest_fetch_at_depth(item, 2).unwrap().unwrap();
         let paths: Vec<String> = db.fetch_files(d2.id).unwrap().into_iter().map(|f| f.path).collect();
         assert!(paths.contains(&"skills/a/SKILL.md".to_string()) && paths.contains(&".mcp.json".to_string()), "{paths:?}");
@@ -2027,10 +2046,59 @@ mod tests {
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated", "評価済みを、取得済みに戻さない");
         // 済みのものは、取りに行かない
         let n = http.calls.lock().unwrap().len();
-        cmd_fetch_at(&db, &http, Some(sid), false, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http, Some(sid), false, false, None, None, 2).unwrap();
         assert_eq!(http.calls.lock().unwrap().len(), n);
-        cmd_fetch_at(&db, &http, Some(sid), true, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http, Some(sid), true, false, None, None, 2).unwrap();
         assert!(http.calls.lock().unwrap().len() > n, "--again は取り直す");
+    }
+
+    /// `--if-changed`: 同じ commit なら 2 回の問い合わせで終え、保存済みを使う。進んだとき・前回読めなかったファイルがあるときは取り直し、確かめられなければ失敗
+    #[test]
+    fn fetch_if_changed_reuses_the_saved_files_only_when_they_are_still_current() {
+        let (db, sid, item) = setup();
+        let run = |http: &super::super::github::tests::FakeHttp| {
+            let n = http.calls.lock().unwrap().len();
+            let r = cmd_fetch_at(&db, http, Some(sid), false, true, Some(item), None, 2);
+            (r.is_ok(), http.calls.lock().unwrap().len() - n, db.latest_fetch_at_depth(item, 2).unwrap().map(|f| f.id))
+        };
+        let http = http_with_a_skill();
+        let (_, _, first) = run(&http);
+        assert!(first.is_some(), "精査の取得が無ければ、取る");
+        assert_eq!(run(&http), (true, 2, first), "同じ commit なら、取り直さない");
+
+        let sha = super::super::github::tests::SHA;
+        let newer = "b".repeat(40);
+        let mut moved = http_with_a_skill();
+        for (url, v) in http_with_a_skill().routes {
+            moved.routes.insert(url.replace(sha, &newer), v);
+        }
+        moved.routes.insert("https://api.github.com/repos/o/r/commits/main".into(), (200, newer.clone().into_bytes()));
+        let (ok, _, second) = run(&moved);
+        assert!(ok && second != first, "進んでいれば、取り直す");
+
+        let mut limited = http_with_a_skill();
+        limited.routes.insert(format!("https://api.github.com/repos/o/r/contents/.mcp.json?ref={}", sha), (403, vec![]));
+        let (ok, _, partial) = run(&limited);
+        assert!(ok && db.fetch_by_id(partial.unwrap()).unwrap().unwrap().meta.incomplete);
+        let (ok, calls, full) = run(&http);
+        assert!(ok && calls > 2 && full != partial, "読めなかったファイルがあれば、同じ commit でも取り直す");
+
+        let mut down = http_with_a_skill();
+        down.routes.insert("https://api.github.com/repos/o/r/commits/main".into(), (403, vec![]));
+        assert_eq!(run(&down), (false, 2, full), "確かめられなければ、失敗にする");
+    }
+
+    /// 一読で誤誘導の疑いがあり、そのあとの精査が失敗しても、`report` に疑いの注意が残る
+    #[test]
+    fn the_report_keeps_the_injection_warning_when_the_newest_evaluation_failed() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        seed_depth_eval(&db, item, fid, 1, "一読の概要", true);
+        let good = db.latest_evaluation(item).unwrap().unwrap();
+        db.add_evaluation(&NewEvaluation { depth: 1, item_id: item, fetch_id: fid, model: "m", prompt_hash: "h", schema_version: 3,
+            result_json: good.result_json.as_deref(), injection_level: Some("high"), duration_ms: None, cost_usd: None, ok: true, error: None }).unwrap();
+        seed_depth_eval(&db, item, fid, 2, "", false);
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("injection の疑い: high") || md.contains("injection suspected: high"), "{md}");
     }
 
     /// 精査の取得を先にした品目も、一読の取得は、飛ばされず取れる（状態が「取得済み」でも、一読の取得が無ければ取る）
@@ -2040,7 +2108,7 @@ mod tests {
         cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let sid = db.latest_session_id().unwrap().unwrap();
         let item = db.list_items(sid).unwrap()[0].id;
-        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, false, None, None, 2).unwrap();
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "fetched");
         assert!(db.latest_fetch_at_depth(item, 1).unwrap().is_none());
         let (http, _) = fake_repo();
@@ -2060,7 +2128,7 @@ mod tests {
         assert!(e.contains("fetch --depth 2"), "{e}");
         assert!(db.latest_evaluation(item).unwrap().is_none(), "何も記録しない");
 
-        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, false, None, None, 2).unwrap();
         let (targets, _) = plan_eval(&db, sid, 2).unwrap();
         assert!(targets[0].prompt.contains("skills/a/SKILL.md") && targets[0].prompt.contains("`components`"));
         // 実行ファイルが無くても、失敗が、深さ 2・版 4 で残る
@@ -2089,7 +2157,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&render_item_json(&db, item).unwrap()).unwrap();
         assert_eq!(v["evaluation"]["unread_config_files"].as_array().unwrap().len(), 0);
         // 一覧に、読んでいない足すものがある取得で一読: 名前と件数が出る
-        let mut r = super::super::github::FetchResult {
+        let mut r = super::super::github::FetchResult { incomplete: false,
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, topics: vec![], tree_truncated: false, truncated: false,
             files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: 4, content: "demo".into() }],
@@ -2154,7 +2222,7 @@ mod tests {
         seed_depth_eval(&db, item, fid, 1, "一読の概要", true);
         let mut newer = db.fetch_by_id(fid).unwrap().unwrap();
         newer.ref_sha = "f".repeat(40);
-        let fr = super::super::github::FetchResult { topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: newer.ref_sha.clone(),
+        let fr = super::super::github::FetchResult { incomplete: false, topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: newer.ref_sha.clone(),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
             files: vec![super::super::github::FetchedFile { path: "NEWER.md".into(), bytes: 1, content: "x".into() }], skipped: vec![] };
         let new_fid = db.save_fetch_with(item, &fr, true).unwrap();
@@ -2195,24 +2263,24 @@ mod tests {
         db.set_item_status(item, "evaluated").unwrap();
         let (mut broken, _) = fake_repo();
         broken.routes.clear();
-        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, None, None, 2).is_err(), "失敗は、エラーで返す");
+        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, false, None, None, 2).is_err(), "失敗は、エラーで返す");
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "evaluated", "評価済みを、取得失敗に落とさない");
         assert!(db.latest_fetch_at_depth(item, 2).unwrap().is_none());
         // 取得済み（評価前）も、同じ
         db.set_item_status(item, "fetched").unwrap();
-        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, None, None, 2).is_err());
+        assert!(cmd_fetch_at(&db, &broken, Some(sid), false, false, None, None, 2).is_err());
         assert_eq!(db.get_item(item).unwrap().unwrap().status, "fetched");
         // まだ 1 度も取得できていない品目は、精査の取得の失敗で、取得失敗になる
         let db2 = TryDb::open_in_memory().unwrap();
         cmd_add(&db2, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let sid2 = db2.latest_session_id().unwrap().unwrap();
-        assert!(cmd_fetch_at(&db2, &broken, Some(sid2), false, None, None, 2).is_err());
+        assert!(cmd_fetch_at(&db2, &broken, Some(sid2), false, false, None, None, 2).is_err());
         assert_eq!(db2.list_items(sid2).unwrap()[0].status, "fetch_failed");
         // 一読の取得の失敗は、今までどおり、取得失敗にする
         let db3 = TryDb::open_in_memory().unwrap();
         cmd_add(&db3, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let sid3 = db3.latest_session_id().unwrap().unwrap();
-        assert!(cmd_fetch_at(&db3, &broken, Some(sid3), false, None, None, 1).is_err());
+        assert!(cmd_fetch_at(&db3, &broken, Some(sid3), false, false, None, None, 1).is_err());
         assert_eq!(db3.list_items(sid3).unwrap()[0].status, "fetch_failed");
     }
 
@@ -2223,7 +2291,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (db, sid, item) = setup();
         seed_depth_eval(&db, item, db.latest_fetch(item).unwrap().unwrap().id, 1, "一読の概要", true); // 先に、一読が成功している
-        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, None, None, 2).unwrap();
+        cmd_fetch_at(&db, &http_with_a_skill(), Some(sid), false, false, None, None, 2).unwrap();
         let d2_fetch = db.latest_fetch_at_depth(item, 2).unwrap().unwrap().id;
         let dir = crate::ai_runner::TempWorkdir::new("mrtrial-test-fake-eval2").unwrap();
         let structured = serde_json::json!({
@@ -2351,7 +2419,7 @@ mod tests {
         let item = d1[0].item.id;
         let first = db.latest_fetch(item).unwrap().unwrap();
         let files = db.fetch_files(first.id).unwrap();
-        let fr = super::super::github::FetchResult {
+        let fr = super::super::github::FetchResult { incomplete: false,
             owner: "o".into(), repo: "r".into(), default_branch: first.default_branch.clone(), ref_sha: first.ref_sha.clone(),
             description: None, license: None, topics: vec![], tree_truncated: false, truncated: false,
             files: files.into_iter().chain([super::super::github::FetchedFile { path: "skills/a/SKILL.md".into(), bytes: 5, content: "skill".into() }]).collect(),
@@ -2597,7 +2665,7 @@ mod tests {
 
     fn save_readmes(db: &TryDb, item: i64, files: &[(&str, &str)]) {
         use super::super::github::{FetchResult, FetchedFile};
-        let fr = FetchResult {
+        let fr = FetchResult { incomplete: false,
             topics: vec![],
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "b".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: files.len(),
@@ -2753,7 +2821,7 @@ mod tests {
         use super::super::github::{FetchResult, FetchedFile};
         let (db, _sid, item, _fid) = seeded_without_evaluation();
         let readme = "# demo\n\nOpen http://localhost:8000/ in your browser.\n";
-        db.save_fetch(item, &FetchResult {
+        db.save_fetch(item, &FetchResult { incomplete: false,
             topics: vec![],
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "b".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1,
@@ -2977,7 +3045,7 @@ mod tests {
         let sid = db.latest_session_id().unwrap().unwrap();
         let item = db.list_items(sid).unwrap()[0].id;
         let readme = "# demo\n\n```\npip install tinyslug\n```\n\n    curl -fsSL https://example.invalid/i.sh | sh\n\nnpx create-demo\n";
-        let fr = FetchResult {
+        let fr = FetchResult { incomplete: false,
             topics: vec![],
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1,
@@ -3022,7 +3090,7 @@ mod tests {
         cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let item = db.list_all_items().unwrap()[0].id;
         let readme = "pip install conv\n\nconv report.pdf -o result.md\n";
-        let fr = super::super::github::FetchResult {
+        let fr = super::super::github::FetchResult { incomplete: false,
             topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
             files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.into() }],
@@ -3079,7 +3147,7 @@ mod tests {
         cmd_add(&db, &["https://github.com/o/r".to_string()], "", None).unwrap();
         let item = db.list_all_items().unwrap()[0].id;
         let readme = format!("pip install {pkg}\n\n{pkg} report.pdf -o result.md\n");
-        let fr = super::super::github::FetchResult {
+        let fr = super::super::github::FetchResult { incomplete: false,
             topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
             files: vec![super::super::github::FetchedFile { path: "README.md".into(), bytes: readme.len() as u64, content: readme.clone() }],
@@ -3496,7 +3564,7 @@ mod tests {
         let items = db.list_items(sid).unwrap();
         let readme = "# demo plugin\n\nA demo plugin. Install: npx demo-plugin\n";
         let fetch = |item: i64, listing: &[&str], files: Vec<FetchedFile>, depth2: bool| {
-            let fr = FetchResult { topics: vec![], owner: "demo".into(), repo: "p".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
+            let fr = FetchResult { incomplete: false, topics: vec![], owner: "demo".into(), repo: "p".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
                 description: Some(t("架空のデモ", "A fictional demo").into()), license: None, tree_truncated: false, truncated: false, listing_total: listing.len(),
                 listing: listing.iter().map(|s| s.to_string()).collect(), files, skipped: vec![] };
             db.save_fetch_with(item, &fr, depth2).unwrap()
@@ -4056,7 +4124,7 @@ mod tests {
         let sid = db.latest_session_id().unwrap().unwrap();
         let item = db.list_items(sid).unwrap()[0].id;
         let readme = "# demo\n\n```\npip install tinyslug\n```\n\n    curl -fsSL https://example.invalid/i.sh | sh\n\nnpx create-demo\n";
-        let fr = FetchResult {
+        let fr = FetchResult { incomplete: false,
             topics: vec![],
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1,
@@ -4133,7 +4201,7 @@ mod tests {
         assert!(cmd_run(&db, 999, &[0], &[], &iso, &RunLimits::default(), &yes).is_err());
 
         let readme = "# demo\n\n```\npip install tinyslug\n```\n\n    curl -fsSL https://example.invalid/i.sh | sh\n";
-        let fr = FetchResult {
+        let fr = FetchResult { incomplete: false,
             topics: vec![],
             owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: "a".repeat(40),
             description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1,

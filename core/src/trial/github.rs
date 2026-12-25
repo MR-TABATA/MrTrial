@@ -145,6 +145,8 @@ pub struct FetchResult {
     pub tree_truncated: bool,
     /// こちらの上限で、候補の一部を読まなかった
     pub truncated: bool,
+    /// 通信の失敗で、読めなかったファイルがある（取り直せば読めるかもしれない）
+    pub incomplete: bool,
     pub files: Vec<FetchedFile>,
     pub skipped: Vec<Skipped>,
     /// リポジトリ全体のパス一覧（先頭から `max_listing` 件まで）
@@ -506,11 +508,16 @@ fn parse_json(resp: &HttpResponse, what: &str) -> Result<serde_json::Value> {
     serde_json::from_slice(&resp.body).with_context(|| crate::tf!("{}: JSON を読めませんでした", "{}: could not read JSON", what))
 }
 
-pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result<FetchResult> {
-    let base = format!("{}repos/{}/{}", API_PREFIX, repo.owner, repo.repo);
+struct Head {
+    meta: serde_json::Value,
+    default_branch: String,
+    ref_sha: String,
+}
 
+/// リポジトリの情報と、既定のブランチの先頭 commit（要求 2 回）
+fn fetch_head(http: &dyn HttpGet, base: &str) -> Result<Head> {
     // 1. リポジトリの情報
-    let resp = http.get(&base, "application/vnd.github+json", 2_000_000)?;
+    let resp = http.get(base, "application/vnd.github+json", 2_000_000)?;
     check_status(&resp, crate::tr!("リポジトリ情報", "repository information"))?;
     let meta = parse_json(&resp, crate::tr!("リポジトリ情報", "repository information"))?;
     let default_branch = meta["default_branch"]
@@ -518,13 +525,6 @@ pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("{}", crate::tr!("既定のブランチを取得できませんでした", "Could not get the default branch")))?
         .to_string();
-    let description = meta["description"].as_str().map(|s| s.to_string());
-    let license = meta["license"]["spdx_id"].as_str().map(|s| s.to_string());
-    let topics: Vec<String> = meta["topics"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|t| t.as_str()).filter(|t| is_topic(t)).map(String::from).take(20).collect())
-        .unwrap_or_default();
-
     // 2. 既定のブランチの先頭 commit の SHA（評価をこの版に固定する）
     let resp = http.get(
         &format!("{}/commits/{}", base, encode_path(&default_branch)),
@@ -536,6 +536,24 @@ pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result
     if !is_hex_sha(&ref_sha) {
         bail!("{}", crate::tf!("commit の SHA の形が不正です: '{}'", "Unexpected commit SHA: '{}'", ref_sha));
     }
+    Ok(Head { meta, default_branch, ref_sha })
+}
+
+/// 既定のブランチの先頭 commit だけを調べる（保存済みの取得が、今も最新かを確かめる）
+pub fn head_sha(http: &dyn HttpGet, repo: &RepoRef) -> Result<String> {
+    Ok(fetch_head(http, &format!("{}repos/{}/{}", API_PREFIX, repo.owner, repo.repo))?.ref_sha)
+}
+
+pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result<FetchResult> {
+    let base = format!("{}repos/{}/{}", API_PREFIX, repo.owner, repo.repo);
+
+    let Head { meta, default_branch, ref_sha } = fetch_head(http, &base)?;
+    let description = meta["description"].as_str().map(|s| s.to_string());
+    let license = meta["license"]["spdx_id"].as_str().map(|s| s.to_string());
+    let topics: Vec<String> = meta["topics"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|t| t.as_str()).filter(|t| is_topic(t)).map(String::from).take(20).collect())
+        .unwrap_or_default();
 
     // 3. ファイル一覧（再帰）
     let resp = http.get(
@@ -573,6 +591,7 @@ pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result
     // 5. 中身を取る（合計の上限・テキストでないものは捨てる）
     let mut files = Vec::new();
     let mut total: u64 = 0;
+    let mut incomplete = false;
     for e in chosen {
         if total + e.size > limits.max_total_bytes {
             skipped.push(Skipped {
@@ -592,6 +611,7 @@ pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result
                 path: e.path,
                 reason: err.to_string(),
             });
+            incomplete = true;
             continue;
         }
         if resp.body.contains(&0u8) {
@@ -627,6 +647,7 @@ pub fn fetch_repo(http: &dyn HttpGet, repo: &RepoRef, limits: &Limits) -> Result
         license,
         tree_truncated,
         truncated,
+        incomplete,
         files,
         skipped,
         listing,

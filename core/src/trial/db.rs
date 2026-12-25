@@ -221,6 +221,9 @@ pub struct FetchMeta {
     /// 精査の上限（設定・説明のファイルを必ず読む）で取った取得。前の版の記録には無い（＝一読の取得）
     #[serde(default)]
     pub required_reads: bool,
+    /// 通信の失敗で読めなかったファイルがある。前の版の記録には無い
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -600,6 +603,7 @@ impl TryDb {
             listing_total: r.listing_total,
             topics: r.topics.clone(),
             required_reads,
+            incomplete: r.incomplete,
         };
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
