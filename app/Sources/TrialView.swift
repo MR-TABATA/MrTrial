@@ -281,7 +281,7 @@ struct TrialDetailPane: View {
                 }
                 .buttonStyle(TrialButtonStyle(tone: .secondary))
                 .help(tr("GitHub の API で、README・設定ファイルなどを読み取って、手元に保存します（読み取りだけ。実行はしません）", "Reads the README and setup files through the GitHub API and saves them locally (read only; nothing is run)"))
-                Button(action: { vm.prepareEval(item, depth: (vm.detail?.evaluation?.isDepth2 ?? false) ? 2 : 1) }) {
+                Button(action: { vm.reevaluate(item) }) {
                     Label(item.status == "evaluated" ? tr("再評価", "Re-evaluate") : tr("評価", "Evaluate"), systemImage: "sparkles")
                 }
                 .buttonStyle(TrialButtonStyle(tone: .secondary))
@@ -578,7 +578,7 @@ struct TrialDetailPane: View {
             if s.ok, let index = s.install_index, let command = s.command, let install = installCommand {
                 let opened = vm.planAllow(item: item, index: index)
                 // 動かす段のコマンドそのものが uvx のときだけ、PyPI は開けたままになる（core の決まりと同じ）
-                let keepsPyPI = opened.contains("uvx") && (command.hasPrefix("uvx ") || command.hasPrefix("uv tool run "))
+                let keepsPyPI = TrialRules.keepsPyPIInRun(opened: opened, command: command)
                 sampleStep(1, install, network: opened.map(TrialRules.egressLabel).joined(separator: " / "))
                 sampleStep(2, command, network: keepsPyPI ? "PyPI" : "")
                 Button(action: { vm.runSampleInTerminal(item, index: index) }) {

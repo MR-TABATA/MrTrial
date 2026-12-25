@@ -1961,4 +1961,38 @@ mod tests {
         }
         assert!(!summary.contains(&p.hash) && details.contains(&p.hash), "{m}");
     }
+
+    /// 見本の実行の要点: 段ごとの通信先（インストールは開く、動かす段は閉じる。uvx で動かすときだけ PyPI）。MrTrial の確認は出さない
+    #[test]
+    fn approval_summary_of_a_sample_run_states_the_network_of_each_phase() {
+        use super::egress::Tool;
+        let plan = crate::trial::sample::SamplePlan {
+            install_index: 0, kind: crate::trial::sample::InputKind::Text,
+            argv: vec!["conv".into(), "/trial/in/sample.txt".into()], help: vec!["conv".into(), "--help".into()], dist: Some("conv".into()),
+        };
+        let base = prepare(7, None, &entries(), &[0]).unwrap().with_sample(&plan, "/x/sample-runs".into());
+        let nets = |p: &Prepared| approval_summary(p, true).lines().filter_map(|l| l.trim().strip_prefix("通信: ").map(String::from)).collect::<Vec<_>>();
+        assert_eq!(nets(&base.clone().with_egress(&[Tool::Pip])), ["pypi.org, files.pythonhosted.org", "なし"]);
+        let summary = approval_summary(&base, true);
+        for i in base.sample.as_ref().unwrap().checks.clone() {
+            assert!(!summary.lines().any(|l| l.ends_with(&format!("  {}", base.displays[i]))), "{summary}");
+        }
+        let mut real = base.clone();
+        let last = real.commands.len() - 1;
+        real.commands[last] = vec!["uvx".into(), "conv".into(), "/trial/in/sample.txt".into()];
+        assert_eq!(nets(&real.with_egress(&[Tool::Pip, Tool::Uvx]))[1], "pypi.org, files.pythonhosted.org");
+    }
+
+    /// 要点から、危険の知らせが消えない: 足した引数・公開するポート・コンテナの中の Docker
+    #[test]
+    fn approval_summary_keeps_the_warnings_for_added_arguments_ports_and_docker() {
+        let mut p = prepare(7, None, &entries(), &[0]).unwrap();
+        p.serve = Some(ServeOpts { container_port: 8000, host_port: 49152 });
+        p.serve_extra = vec!["--host".into(), "0.0.0.0".into()];
+        let s = approval_summary(&p, true);
+        assert!(s.contains("あなたが足した引数: --host 0.0.0.0") && s.contains("127.0.0.1:49152"), "{s}");
+        p.image = DOCKER_IMAGE.to_string();
+        let s = approval_summary(&p, true);
+        assert!(s.contains("Docker を動かします（VM の中の権限は広げます）"), "{s}");
+    }
 }

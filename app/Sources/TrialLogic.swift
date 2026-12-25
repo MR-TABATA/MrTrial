@@ -52,12 +52,25 @@ enum TrialRules {
         }
     }
 
-    /// 入れ方の実行で通信を開ける道具。コマンドから決める（選ばせない）。GitHub は、コマンドに github が出るか、
+    /// コマンドが GitHub から取るか: `github.com` の URL か、`github:` の指定。名前に github を含むだけ（`server-github` など）は違う
+    static func fetchesFromGitHub(_ command: String) -> Bool {
+        command.lowercased().range(of: #"(^|[\s"'=/@+])github\.com($|[/:\s"'#?])|(^|[\s"'=@])github:"#, options: .regularExpression) != nil
+    }
+
+    /// 見本の「動かす段」で PyPI が開いたままになるか（core の決まりと同じ: 動かすコマンドそのものが uvx のとき）
+    static func keepsPyPIInRun(opened: [String], command: String) -> Bool {
+        opened.contains("uvx") && (command.hasPrefix("uvx ") || command.hasPrefix("uv tool run "))
+    }
+
+    /// 再評価の深さ。精査済みなら 2、一読か未評価なら 1
+    static func reevaluationDepth(isDepth2: Bool?) -> Int { isDepth2 == true ? 2 : 1 }
+
+    /// 入れ方の実行で通信を開ける道具。コマンドから決める（選ばせない）。GitHub は、コマンドが GitHub から取るか、
     /// 先にリポジトリを取る docker build / compose のとき。core の表に無い道具は入れない
     static func planTools(command: String, available: [String]) -> [String] {
         let w = command.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
         var t = Set([hintTool(forCommand: command)].compactMap { $0 })
-        if command.lowercased().contains("github") || (w.first == "docker" && w.dropFirst().contains { $0 == "build" || $0 == "compose" }) { t.insert("github") }
+        if fetchesFromGitHub(command) || (w.first == "docker" && w.dropFirst().contains { $0 == "build" || $0 == "compose" }) { t.insert("github") }
         return egressToolOrder.filter { t.contains($0) && available.contains($0) }
     }
 

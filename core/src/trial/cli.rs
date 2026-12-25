@@ -1815,14 +1815,19 @@ pub fn render_report_md(db: &TryDb, session_id: i64) -> Result<String> {
     for it in &items {
         let latest = db.latest_fetch(it.id)?;
         let eval = db.main_evaluation(it.id)?;
-        let (fetch, refetched) = fetch_used_for_report(db, &latest, &eval)?;
+        // 中身を出す評価（直近が失敗なら、直前の成功）。取得の記録と注意は、この評価が使ったものにそろえる
+        let shown = match &eval {
+            Some(e) if !e.ok => db.main_ok_evaluation(it.id)?.or_else(|| eval.clone()),
+            _ => eval.clone(),
+        };
+        let (fetch, refetched) = fetch_used_for_report(db, &latest, &shown)?;
         let mut notes: Vec<String> = Vec::new();
         if let Some(f) = &fetch {
             if f.truncated {
                 notes.push(crate::tr!("上限で一部を読んでいない", "some not read because of limits").into());
             }
         }
-        if let Some(e) = &eval {
+        if let Some(e) = &shown {
             if let Some(l) = e.injection_level.as_deref() {
                 if l != "none" {
                     notes.push(crate::tf!("injection の疑い: {}", "injection suspected: {}", l));
@@ -2140,6 +2145,22 @@ mod tests {
         let md = render_report_md(&db, sid).unwrap();
         assert!(md.contains("取り直した一読の概要") && !md.contains("直前の成功した評価の内容"), "{md}");
         assert_eq!(plan_for_item(&db, item).unwrap().row.version, 3);
+    }
+
+    /// 一読のあとに取り直し、精査が失敗した品目の `report`: 下に残す一読と、同じ取得の記録を出す
+    #[test]
+    fn the_report_shows_the_fetch_of_the_evaluation_it_keeps_when_the_newest_one_failed() {
+        let (db, sid, item, fid) = seeded_without_evaluation();
+        seed_depth_eval(&db, item, fid, 1, "一読の概要", true);
+        let mut newer = db.fetch_by_id(fid).unwrap().unwrap();
+        newer.ref_sha = "f".repeat(40);
+        let fr = super::super::github::FetchResult { topics: vec![], owner: "o".into(), repo: "r".into(), default_branch: "main".into(), ref_sha: newer.ref_sha.clone(),
+            description: None, license: None, tree_truncated: false, truncated: false, listing_total: 1, listing: vec!["README.md".into()],
+            files: vec![super::super::github::FetchedFile { path: "NEWER.md".into(), bytes: 1, content: "x".into() }], skipped: vec![] };
+        let new_fid = db.save_fetch_with(item, &fr, true).unwrap();
+        seed_depth_eval(&db, item, new_fid, 2, "", false);
+        let md = render_report_md(&db, sid).unwrap();
+        assert!(md.contains("一読の概要") && !md.contains("NEWER.md") && !md.contains(&"f".repeat(12)), "{md}");
     }
 
     /// 計画・計画の JSON・一覧の JSON・品目の JSON・`report` は、精査の成功を、あとの一読の成功より優先して読む

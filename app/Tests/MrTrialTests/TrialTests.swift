@@ -287,6 +287,22 @@ final class TrialViewModelTests: XCTestCase {
         XCTAssertEqual(vm.evalSheet?.depth, 1)
     }
 
+    // 精査済みの再評価: 精査用の取得をやり直して（--again）、深さ 2 の予定を出す。一読・未評価は、取得しない
+    func testReevaluatingAScrutinyItemRefetchesItsFilesFirst() throws {
+        XCTAssertEqual([true, false, nil].map { TrialRules.reevaluationDepth(isDepth2: $0) }, [2, 1, 1])
+        let core = FakeCore(); reply(core)
+        let base = core.autoReply!
+        core.autoReply = { args in args.contains("fetch") ? (true, "ok") : base(args) }
+        let vm = makeVM(core)
+        let target = try item()
+        vm.detail = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.replacingOccurrences(of: #""evaluation":{"#, with: #""evaluation":{"depth":2,"#).utf8))
+        vm.reevaluate(target)
+        let fetch = try XCTUnwrap(core.calls.first(where: { $0.contains("fetch") })).joined(separator: " ")
+        XCTAssertTrue(fetch.contains("--depth 2") && fetch.contains("--again"), fetch)
+        XCTAssertEqual(vm.evalSheet?.depth, 2)
+        XCTAssertEqual(core.count(containing: "--yes"), 0)
+    }
+
     // core の JSON の、評価の深さ・コンポーネント・読んでいないファイルを、窓が読める。古い core（フィールドなし）は、一読として読む
     func testDetailDecodesDepthComponentsAndUnreadFiles() throws {
         let old = try JSONDecoder().decode(TrialDetail.self, from: Data(showSample.utf8))
@@ -551,6 +567,11 @@ final class PlanAllowTests: XCTestCase {
                                  evaluated: true, kind: nil, summary: nil, injection_level: nil, problem: nil, runs: nil)
         XCTAssertEqual(vm.planAllow(item: item, index: 3), ["pip"])
         XCTAssertTrue(vm.approvalCommand(item: item, index: 0).hasSuffix("run 1 --pick 0 --allow npm"))
+        // 表示中の詳細と違う品目には、何も開けない
+        let other = TrialListItem(item_id: 8, session_id: 1, repo: "o/other", url: "u", status: "evaluated", created_at: "",
+                                  evaluated: true, kind: nil, summary: nil, injection_level: nil, problem: nil, runs: nil)
+        XCTAssertEqual(vm.planAllow(item: other, index: 3), [])
+        XCTAssertFalse(vm.approvalCommand(item: other, index: 3).contains("--allow"))
         vm.runInTerminal(item, index: 3)
         XCTAssertEqual(core.calls.last, ["launch-script", "1", "--pick", "3", "--allow", "pip"])
         vm.busy = nil

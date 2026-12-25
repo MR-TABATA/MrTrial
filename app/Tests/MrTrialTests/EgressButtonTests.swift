@@ -23,6 +23,23 @@ final class EgressButtonTests: XCTestCase {
         XCTAssertEqual(TrialRules.planTools(command: "pip install x", available: []), [], "core の表に無い道具は、開けない")
     }
 
+    func testANameContainingGitHubDoesNotOpenGitHub() {
+        let all = ["uvx", "pip", "npm", "github"]
+        XCTAssertEqual(TrialRules.planTools(command: "npx -y @modelcontextprotocol/server-github", available: all), ["npm"])
+        XCTAssertEqual(TrialRules.planTools(command: "pip install github-mcp", available: all), ["pip"])
+        XCTAssertEqual(TrialRules.planTools(command: "pip install x --index-url https://github.company.test/simple", available: all), ["pip"])
+        for command in ["pip install git+ssh://git@github.com/o/r", "npm install https://github.com/o/r", "npm i github:o/r"] {
+            XCTAssertTrue(TrialRules.planTools(command: command, available: all).contains("github"), command)
+        }
+    }
+
+    func testOnlyAUvxRunCommandKeepsPyPIOpen() {
+        XCTAssertTrue(TrialRules.keepsPyPIInRun(opened: ["uvx"], command: "uvx x"))
+        XCTAssertTrue(TrialRules.keepsPyPIInRun(opened: ["uvx"], command: "uv tool run x"))
+        XCTAssertFalse(TrialRules.keepsPyPIInRun(opened: ["uvx"], command: "python x.py"))
+        XCTAssertFalse(TrialRules.keepsPyPIInRun(opened: ["pip"], command: "uvx x"))
+    }
+
     func testHintNamesTheToolTheInstallUsesButNeverPressesIt() {
         XCTAssertEqual(TrialRules.hintTool(forCommand: "pip install markitdown"), "pip")
         XCTAssertEqual(TrialRules.hintTool(forCommand: "python3 -m pip install x"), "pip")

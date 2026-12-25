@@ -342,11 +342,11 @@ final class TrialViewModel: ObservableObject {
 
     /// 一読の結果から、精査（設定・説明のファイルも読む）へ進む。
     /// 精査用の取得（GitHub の読み取りだけ。LLM は呼ばない）をしてから、評価の予定を出す。LLM を呼ぶのは、予定の確認のあとだけ
-    func continueToDepth2(_ item: TrialListItem) {
+    func continueToDepth2(_ item: TrialListItem, again: Bool = false) {
         guard !isBusy else { return }
         banner = nil
         busy = tr("\(item.repo) の設定・説明ファイルを取得中…（GitHub から読み取ります）", "Fetching the settings and description files of \(item.repo)… (reading from GitHub)")
-        core.run(args: args(["fetch", String(item.session_id), "--item", String(item.item_id), "--depth", "2"] + readmeLangArgs)) { [weak self] ok, out in
+        core.run(args: args(["fetch", String(item.session_id), "--item", String(item.item_id), "--depth", "2"] + readmeLangArgs + (again ? ["--again"] : []))) { [weak self] ok, out in
             guard let self = self else { return }
             self.busy = nil
             if !ok {
@@ -356,6 +356,14 @@ final class TrialViewModel: ObservableObject {
             }
             self.prepareEval(item, depth: 2)
         }
+    }
+
+    /// 「評価」「再評価」。精査済みの品目は、精査のまま。画面の「取り直す」は精査用のファイルを取らないので、
+    /// 先に精査用の取得をやり直す（古いファイルで再評価しない）
+    func reevaluate(_ item: TrialListItem) {
+        let evaluation = detail?.item.item_id == item.item_id ? detail?.evaluation : nil
+        if TrialRules.reevaluationDepth(isDepth2: evaluation?.isDepth2) == 2 { continueToDepth2(item, again: true) }
+        else { prepareEval(item) }
     }
 
     /// 予定だけを出す。LLM は呼ばない
